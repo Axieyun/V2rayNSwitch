@@ -89,13 +89,27 @@ binConfig:    D:\安装包\梯子\binConfigs\config.json
 当前节点:     美国1075原生优化   (共 144 个)
 出口端口:     30808
 DNS:          国内 (223.5.5.5, 119.29.29.29, tcp://119.29.29.29)
-TUN 配置:     关闭
-TUN 网卡:     (不存在)
+TUN 配置:     开启
+TUN 网卡:     Velo  开启
 系统代理:     开 127.0.0.1:30808
-出口 IP:      112.23.*.*  CN Nanjing
+出口 IP:      154.83.*.*  US Los Angeles
 
 代理是否生效: 是
 ```
+
+### ⚠️ TUN 网卡名是 `Velo`（不是 Meta / wintun）
+
+**这个坑踩过一次**（2026-12-15）：velocore 建的 TUN 网卡叫 **`Velo`**，
+描述是 `Velo Tunnel`，而它的 `NetworkInterfaceType` 是 **53** ——
+一个 .NET 枚举里**没有定义**的原始值（既不是 `Tunnel` 也不是 `Ethernet`）。
+
+第一版只用名字匹配 5 个关键词（Clash / Mihomo / Meta / wintun / velocore），
+**`Velo` 一个都不中**，于是状态栏误报「TUN 配置已开启，但网卡不存在」——
+把用户指去"去 v2rayN 里把 TUN 关掉再打开"，其实 TUN 好好的。
+
+修法：**名字和描述都匹配**（描述里的 "Velo Tunnel" 含 `TUN`），
+并加一条 `n == "Velo"` 的精确匹配。`IsTunLike()`（决定哪些网卡不该写 DNS）
+也做了同样修正。
 
 ### 编译
 

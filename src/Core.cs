@@ -2415,15 +2415,35 @@ namespace V2rayNSwitch
         // =================================================================
         // 系统网络（网卡 DNS / IPv6）
         // =================================================================
-        // 判断是不是 Clash 自己的 TUN 网卡
+        // 判断是不是代理软件自己的 TUN 网卡。
+        //
+        // ⚠ 实测：velocore 的 TUN 网卡叫 "Velo"、描述 "Velo Tunnel"，
+        //   而它的 NetworkInterfaceType 是 **53**（未在 .NET 枚举里定义），
+        //   既不是 Tunnel 也不是 Ethernet —— 所以不能只靠 type 判断。
         static bool IsTunLike(NetworkInterface ni)
         {
             if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
             var n = ni.Name ?? "";
-            return n.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("TUN", StringComparison.OrdinalIgnoreCase) >= 0;
+            var d = ni.Description ?? "";
+            return MatchesTunKeyword(n) || MatchesTunKeyword(d)
+                || n.Equals("Velo", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 网卡名/描述里有没有代理软件 TUN 的特征词。
+        ///
+        /// 这个词表要覆盖：Clash 系（mihomo / Meta）、v2rayN 系（velocore → "Velo"）、
+        /// 以及通用名（TUN / wintun）。
+        /// </summary>
+        static bool MatchesTunKeyword(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            return s.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("TUN", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("wintun", StringComparison.OrdinalIgnoreCase) >= 0
+                || s.IndexOf("velocore", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         // 找出所有真正对外的物理网卡。
@@ -2814,16 +2834,23 @@ namespace V2rayNSwitch
             //
             // v2rayN 的 TUN 网卡名（velocore 的 wintun 设备）实测是 "Meta"。
             // 比 Clash 多认 "wintun" / "velocore" 两种 —— 不同版本可能不一样。
+            //
+            // ⚠ 2026-12-15 实测：velocore 建的 TUN 网卡叫 **"Velo"**，
+            //   描述是 "Velo Tunnel"。**名字里既没有 TUN 也没有 velocore**，
+            //   所以原来那 5 个关键词全都匹配不上 —— 状态栏会误报
+            //   「TUN 配置已开启，但网卡不存在」，让用户以为 TUN 坏了。
+            //
+            //   改成**同时匹配名字和描述**：描述里明确写着 "Velo Tunnel"。
+            //   再加 "Velo" 名字前缀（精确等于，避免匹配到 "Velodyne" 这种无关设备）。
             try
             {
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     var n = ni.Name;
-                    if (n.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        n.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        n.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        n.IndexOf("wintun", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        n.IndexOf("velocore", StringComparison.OrdinalIgnoreCase) >= 0)
+                    var desc = ni.Description ?? "";
+                    var isTun = MatchesTunKeyword(n) || MatchesTunKeyword(desc)
+                                || n.Equals("Velo", StringComparison.OrdinalIgnoreCase);
+                    if (isTun)
                     {
                         s.TunName = n;
                         s.TunState = ni.OperationalStatus == OperationalStatus.Up ? "开启" : "关闭";
