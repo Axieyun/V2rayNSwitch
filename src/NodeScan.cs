@@ -81,10 +81,26 @@ namespace V2rayNSwitch
     /// </summary>
     internal static class NodeScan
     {
-        /// <summary>最多测这么多条，防止节点特别多时跑一小时</summary>
-        public const int MaxNodes = 24;
-        /// <summary>整轮预算，超了就带着已有结果收工</summary>
-        public const int BudgetMs = 240000;
+        /// <summary>
+        /// 最多测这么多条。
+        ///
+        /// v2rayN 一台就有 144 个节点（Clash 时代只有 15 个）——
+        /// 原来 24 的上限等于只测 1/6，会漏掉真正好的节点。
+        ///
+        /// 设 0 = 不限制，测全部。
+        /// 144 条 × 约 3.5 秒 ≈ 8-9 分钟（比原来 24 条的 88 秒长）。
+        /// 所以：**进度会实时打到日志里**，用户可以随时点「取消」。
+        /// </summary>
+        public const int MaxNodes = 0;
+
+        /// <summary>
+        /// 整轮预算，超了就带着已有结果收工。
+        ///
+        /// 全量体检（144 条）大约要 9 分钟，所以给 30 分钟。
+        /// 0 = 不限制。
+        /// </summary>
+        public const int BudgetMs = 1800000;
+
         /// <summary>单条节点取出口 IP 的预算 —— 比常规短，因为要测很多条</summary>
         const int IpBudgetMs = 3500;
 
@@ -311,10 +327,21 @@ namespace V2rayNSwitch
                     if (db <= 0) db = int.MaxValue;
                     return da.CompareTo(db);
                 });
-                if (candidates.Count > MaxNodes) candidates = candidates.Take(MaxNodes).ToList();
+                // MaxNodes = 0 表示「不限制，测全部」—— 不能写成
+                // candidates.Count > MaxNodes（那样恒真，Take(0) 一条都不测）。
+                if (MaxNodes > 0 && candidates.Count > MaxNodes)
+                {
+                    log("候选 " + candidates.Count + " 条 → 按延迟取前 " + MaxNodes + " 条");
+                    candidates = candidates.Take(MaxNodes).ToList();
+                }
 
                 var fast = candidates.Count(n => { int d; return delay.TryGetValue(n, out d) && d > 0; });
                 log("可用 " + fast + " / " + candidates.Count + " 条（延迟测不通的也会试一次）");
+                if (candidates.Count > 30)
+                {
+                    log("预计耗时 " + Math.Round(candidates.Count * 3.5 / 60.0, 1)
+                        + " 分钟（中途可点「取消」）");
+                }
                 log("");
 
                 // ---- 5. 逐条实测 ----
