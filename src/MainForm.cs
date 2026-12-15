@@ -1282,8 +1282,28 @@ namespace V2rayNSwitch
             _btnNodeScan.Text = "取消";
             try
             {
-                var result = await Task.Run(() => NodeScan.RunFromConfig(
-                    m => Log("  " + m, Skin.Cur.TextSecondary)));
+                var result = await Task.Run(() =>
+                {
+                    // v2rayN 没有 config.yaml 的 proxies 段 —— 节点在
+                    // binConfigs\velo-nodes.conf（ini 风格），而且里面是
+                    // masque / mieru 这些 mihomo 不认的协议。
+                    //
+                    // 所以走**控制接口**这条路：v2rayN 的 velocore 一直开着
+                    // api-listen，**换节点**用 PUT /proxies/proxy。
+                    //
+                    // 旧项目（Clash Plus）那边接口默认关着，所以它的主路径
+                    // 是 RunFromConfig（读 config.yaml 另起一个内核实测）。
+                    // 在 v2rayN 下那个路径拿不到节点（读不到节点列表），
+                    // 必须走 Run()。
+                    var api = NodeScan.Run(m => Log("  " + m, Skin.Cur.TextSecondary));
+                    if (api.Ok) return api;
+
+                    // 接口不可用时才回退到「读配置文件」那条（只在有 Clash 风格
+                    // yaml 时才有意义，v2rayN 下基本不会成功，但留着不亏）
+                    Log("  （控制接口路径失败：" + api.Error + " → 回退读取配置文件）",
+                        Skin.Cur.Warning);
+                    return NodeScan.RunFromConfig(m => Log("  " + m, Skin.Cur.TextSecondary));
+                });
 
                 Log("", Skin.Cur.TextMuted);
                 if (!result.Ok)

@@ -383,7 +383,30 @@ namespace V2rayNSwitch
             ClashApi.ProxyInfo p;
             if (string.Equals(mode, "global", StringComparison.OrdinalIgnoreCase) &&
                 proxies.TryGetValue("GLOBAL", out p) && p != null && p.All.Count > 0)
-                return "GLOBAL";
+            {
+                // ⚠ 但要先看 GLOBAL 里装的是不是真节点。
+                //
+                // v2rayN 的 GLOBAL 组只有 [proxy, DIRECT, REJECT] 三个 ——
+                // 「proxy」是个**子组**，不是节点。此时在 GLOBAL 上切节点
+                // 没有意义（下面 candidates 会被 IsGroup 全滤掉，一个也测不了，
+                // 报「组 GLOBAL 里没有可测的节点」）。
+                //
+                // 所以先数一下 GLOBAL 里有多少「真节点」：
+                // 既不是组，也不是内置的 DIRECT/REJECT（那两个 type 是
+                // Direct/Reject，IsGroup 为 false，但它们根本不能测速）。
+                int realNodes = 0;
+                foreach (var name in p.All)
+                {
+                    ClashApi.ProxyInfo sub;
+                    if (!proxies.TryGetValue(name, out sub) || sub == null) continue;
+                    if (sub.IsGroup) continue;
+                    var t = (sub.Type ?? "").ToLowerInvariant();
+                    if (t == "direct" || t == "reject" || t == "pass") continue;
+                    realNodes++;
+                }
+                if (realNodes > 0) return "GLOBAL";
+                if (log != null) log("GLOBAL 组里没有真节点（只有子组/DIRECT/REJECT）→ 改用 proxy 组");
+            }
 
             // rule 模式下，找名字最像「主选择组」的那个
             foreach (var want in new[] { "proxy", "PROXY", "Proxy", "节点选择", "全球直连", "GLOBAL" })

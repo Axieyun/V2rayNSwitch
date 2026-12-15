@@ -3349,11 +3349,18 @@ namespace V2rayNSwitch
                         return;
                     }
 
-                    // 默认走「读 config.yaml + 自起独立内核」这条路 ——
-                    // 它不需要 Clash 开外部控制器，也不需要任何权限，
-                    // 是 GUI 里「节点体检」按钮实际用的路径。
-                    // 想走 REST API 那条老路用 --node-scan-api。
-                    var scan = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
+                    // v2rayN 的节点在 binConfigs\velo-nodes.conf（ini），
+                    // 而且多是 masque / mieru —— mihomo 不认那些协议。
+                    // 所以必须走**控制接口**（把 API 路径提到前面）。
+                    //
+                    // 旧项目是反过来的：Clash Plus 的 external-controller
+                    // 默认关着，只能读 config.yaml 另起内核实测。
+                    var scan = NodeScan.Run(m => Console.WriteLine("  " + m));
+                    if (!scan.Ok && NodeScan.Running == false)
+                    {
+                        Console.WriteLine("  （控制接口路径失败：" + scan.Error + " → 回退读配置文件）");
+                        scan = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
+                    }
                     var dump = NodeScan.Format(scan);
                     Console.WriteLine();
                     Console.WriteLine(dump);
@@ -3370,7 +3377,12 @@ namespace V2rayNSwitch
                     Core.Initialize();
 
                     Console.WriteLine();
-                    var tr = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
+                    var tr = NodeScan.Run(m => Console.WriteLine("  " + m));
+                    if (!tr.Ok && NodeScan.Running == false)
+                    {
+                        Console.WriteLine("  （控制接口路径失败：" + tr.Error + " → 回退读配置文件）");
+                        tr = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
+                    }
                     var dump2 = NodeScan.Format(tr);
                     Console.WriteLine();
                     Console.WriteLine(dump2);
