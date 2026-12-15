@@ -1,0 +1,229 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Web.Script.Serialization;
+
+namespace V2rayNSwitch
+{
+    /// <summary>
+    /// 给 NodeScan / Mihomo 用的「Clash API 兼容层」，内部走 velocore。
+    ///
+    /// ## 为什么保留 ClashApi 这个名字
+    ///
+    /// NodeScan.cs（1067 行）和 Mihomo.cs（580 行）里有 20 多处调用
+    /// ClashApi.Read / Proxies / Select / GroupDelay …
+    /// 这些逻辑是通用的（节点体检、延迟排序、体检流程），
+    /// 换个内核不该重写 1600 行。
+    ///
+    /// 所以这里提供**签名完全一样**的 ClashApi，内部转给 VeloApi。
+    ///
+    /// ## 和旧实现的关键差别
+    ///
+    /// | 项 | 旧（mihomo / Clash Plus） | 新（velocore / v2rayN） |
+    /// |---|---|---|
+    /// | 端点来源 | 读 config.yaml 的 external-controller | 读 binConfigs\config.json 的 api-listen |
+    /// | 默认端口 | 9090 | 30813 |
+    /// | 组名 | GLOBAL / proxy | **proxy**（velocore 的组就叫 proxy） |
+    /// | 切节点 | PUT /proxies/{组} {"name":...} | **一样**（实测 204） |
+    /// | 延迟测试 | GET /group/{组}/delay | 先用 /proxies 里的 history（v2rayN 自己测过） |
+    ///
+    /// **注意**：旧实现有个「EnableEndpoint / RestartAndWait」要去改 config.yaml
+    /// 再重启内核。v2rayN 这里不需要 —— 控制接口**一直开着**
+    /// （config.json 里写死了 api-listen，v2rayN 生成的）。这两个方法保留成
+    /// no-op，只回报「已经可用」，避免改调用方的流程。
+    /// </summary>
+    internal static class ClashApi
+    {
+        public const int DefaultPort = 30813;
+
+        public class Endpoint
+        {
+            public string Host = "127.0.0.1";
+            public int Port = DefaultPort;
+            public string Secret = "";
+
+            public string Base
+            {
+                get { return "http://" + Host + ":" + Port; }
+            }
+        }
+
+        public class ProxyInfo
+        {
+            public string Name = "";
+            public string Type = "";
+            public string Now = "";
+            public List<string> All = new List<string>();
+            /// <summary>最近一次延迟（毫秒）。-1 表示没测过 —— 旧实现没这个字段，新增</summary>
+            public int Delay = -1;
+
+            public bool IsGroup
+            {
+                get
+                {
+                    var t = (Type ?? "").ToLowerInvariant();
+                    return t == "selector" || t == "urltest" || t == "fallback" ||
+                           t == "loadbalance" || t == "relay";
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------
+        // Endpoint 发现
+        // ---------------------------------------------------------------
+
+        /// <summary>
+        /// 读控制接口。v2rayN 这边**没有「开关」** ——
+        /// api-listen 是 v2rayN 生成 config.json 时写进去的，一直可用。
+        /// 所以这里只做一件事：把 VeloApi 已发现的地址包装成 Endpoint。
+        /// </summary>
+        public static Endpoint Read()
+        {
+            if (string.IsNullOrEmpty(VeloApi.Base)) return null;
+            try
+            {
+                var uri = new Uri(VeloApi.Base);
+                return new Endpoint
+                {
+                    Host = uri.Host,
+                    Port = uri.Port,
+                    Secret = VeloApi.Secret ?? ""
+                };
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// 旧实现用来去改 config.yaml 打开 external-controller。
+        /// **v2rayN 不需要** —— 控制接口一直开着。直接回报可用。
+        /// </summary>
+        public static bool EnableEndpoint(Action<string> log, out string secret)
+        {
+            secret = VeloApi.Secret ?? "";
+            var ep = Read();
+            if (ep == null)
+            {
+                if (log != null) log("找不到 v2rayN 控制接口 —— 确认 v2rayN 正在运行");
+                return false;
+            }
+            if (log != null) log("v2rayN 控制接口本来就开着：" + ep.Base);
+            return true;
+        }
+
+        /// <summary>
+        /// 旧实现要重启 Clash 让 config.yaml 生效。
+        /// **v2rayN 不需要**（我们不靠改配置文件切节点）。
+        /// 保留签名，只做一次探活。
+        /// </summary>
+        public static bool RestartAndWait(Action<string> log, int waitMs)
+        {
+            if (log != null) log("（v2rayN 不需要重启内核 —— 控制接口一直可用）");
+            return Version(Read(), waitMs) != null;
+        }
+
+        // ---------------------------------------------------------------
+        // 查询
+        // ---------------------------------------------------------------
+
+        /// <summary>内核版本（旧实现返回字符串；这里返回 "velo-0.1" 这种）</summary>
+        public static string Version(Endpoint ep, int timeoutMs)
+        {
+            var v = VeloApi.GetVersion();
+            if (v == null) return null;
+            return v.Version;
+        }
+
+        /// <summary>当前模式（rule / direct / global）</summary>
+        public static string Mode(Endpoint ep)
+        {
+            var c = VeloApi.GetConfigs();
+            return c == null ? null : c.Mode;
+        }
+
+        /// <summary>取全部代理/组。失败返回 null。</summary>
+        public static Dictionary<string, ProxyInfo> Proxies(Endpoint ep, int timeoutMs)
+        {
+            var nodes = VeloApi.GetProxies();
+            if (nodes == null || nodes.Count == 0) return null;
+
+            var res = new Dictionary<string, ProxyInfo>();
+            foreach (var kv in nodes)
+            {
+                var n = kv.Value;
+                res[kv.Key] = new ProxyInfo
+                {
+                    Name = n.Name,
+                    Type = n.Type,
+                    Delay = n.Delay
+                };
+            }
+            // 组（proxy / GLOBAL）要单独查一次 —— /proxies 里组的信息不全
+            foreach (var gname in new[] { "proxy", "GLOBAL" })
+            {
+                var g = VeloApi.GetGroup(gname);
+                if (g == null || string.IsNullOrEmpty(g.Name)) continue;
+                res[gname] = new ProxyInfo
+                {
+                    Name = g.Name,
+                    Type = g.Type,
+                    Now = g.Now,
+                    All = g.All,
+                    Delay = g.Type == null ? -1 : HistoryDelay(gname)
+                };
+            }
+            return res;
+        }
+
+        static int HistoryDelay(string name)
+        {
+            var all = VeloApi.GetProxies();
+            if (all == null) return -1;
+            VeloApi.ProxyNode n;
+            if (all.TryGetValue(name, out n)) return n.Delay;
+            return -1;
+        }
+
+        // ---------------------------------------------------------------
+        // 操作
+        // ---------------------------------------------------------------
+
+        /// <summary>切节点。实测 PUT /proxies/proxy {"name":"..."} → 204</summary>
+        public static bool Select(Endpoint ep, string group, string node)
+        {
+            string err;
+            return VeloApi.SelectNode(group, node, out err);
+        }
+
+        /// <summary>
+        /// 测组内全部成员的延迟。
+        ///
+        /// 旧实现走 `/group/{组}/delay`（mihomo 现场并发测）。
+        /// velocore 这边**不需要另发请求** —— v2rayN 自己就在测，
+        /// 结果就在 `/proxies` 每项的 `history` 里。
+        ///
+        /// 如果 history 空（刚启动还没测），返回空字典 ——
+        /// 调用方（NodeScan）会按「没测到延迟」处理，这是合理的。
+        /// </summary>
+        public static Dictionary<string, int> GroupDelay(Endpoint ep, string group, int timeoutMs)
+        {
+            var res = new Dictionary<string, int>();
+            var nodes = VeloApi.GetProxies();
+            if (nodes == null) return res;
+            foreach (var kv in nodes)
+            {
+                if (kv.Value.Delay > 0) res[kv.Key] = kv.Value.Delay;
+            }
+            return res;
+        }
+
+        // ---------------------------------------------------------------
+        // 兼容：NodeScan 还会用到的静态字段
+        // ---------------------------------------------------------------
+
+        /// <summary>最近一次错误（旧实现有 LastError，NodeScan 可能读）</summary>
+        public static string LastError
+        {
+            get { return VeloApi.LastError; }
+        }
+    }
+}

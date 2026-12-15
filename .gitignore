@@ -1,0 +1,5 @@
+﻿dist/
+*.user
+*.suo
+/bin/
+/obj/

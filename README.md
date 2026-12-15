@@ -1,0 +1,190 @@
+# V2rayNSwitch — v2rayN 一键切换
+
+从 [clash-switch](https://github.com/Axieyun/clash-switch) 移植，适配 **v2rayN + velocore**。
+
+原项目（Clash Plus / mihomo）**完全没动**，这是独立的新目录。
+
+---
+
+## 这个工具做什么
+
+它不帮你翻墙。它做的是：**在已经连上代理之后**，
+
+- 改 DNS 防泄露（开分路 DNS，国外走加密 DNS）
+- 开关 TUN
+- 系统时区对齐出口国家
+- 浏览器语言对齐出口国家
+- WebRTC 防泄漏
+- 出口 IP / 风险画像 / 节点体检
+
+---
+
+## v2rayN 和 Clash Plus 的差别（移植时踩过的）
+
+| 项 | Clash Plus（旧） | v2rayN（新） |
+|---|---|---|
+| **本地端口** | 7877 | **30808** |
+| **配置文件** | `%APPDATA%\Clash Plus\Clash Plus\config.yaml` + `shared_preferences.json` | **`D:\安装包\梯子\guiConfigs\guiNConfig.json`** + `binConfigs\config.json` |
+| **内核** | mihomo（`MyClashCore.exe`） | **velocore**（`bin\velocore\velocore.exe`） |
+| **控制接口** | 默认关闭，要手工开 `external-controller` | **一直开着**：`api-listen = 127.0.0.1:30813` |
+| **控制接口风格** | Clash REST API | **完全一样的 Clash 风格**（mihomo 兼容） |
+| **节点类型** | vmess / vless / ss / trojan | **MASQUE**（大多数）+ mieru |
+| **改配置后** | 必须重启内核 | **不需要重启**；v2rayN 自己翻译 |
+| **目录** | 装在 `AppData`（固定） | **绿色软件，目录不定** —— 靠环境变量/进程/常见路径探测 |
+
+### 控制接口实测（2026-12-15）
+
+```
+GET   /version          {"version":"velo-0.1","revision":"edbc96fd","meta":true}
+GET   /configs          mixed-port=30808, mode=rule|direct|global, tun{enable,stack}
+GET   /proxies          全部节点 + history（含 delay）
+GET   /proxies/proxy    {"now":"美国1018优化","all":[...144 个...]}
+PUT   /proxies/proxy    {"name":"节点名"}  → 204，切节点
+PATCH /configs          {"mode":"rule"}    → 204，切模式
+```
+
+> ⚠️ PowerShell 里用 `curl -d '{"name":"x"}'` 会因引号转义回 400。
+> 必须把 body 写文件用 `--data-binary @file`。本程序用 .NET 直接发请求，没这个问题。
+
+---
+
+## ⚠️ 最关键的坑：`mode=direct`
+
+实测这台机器一开始是 **`mode: direct`** —— 此时：
+
+- 系统代理指向 `127.0.0.1:30808`（看着是开着的）
+- 请求也进了内核
+- **但内核按 direct 处理，直接放行 —— 出口还是本机 IP！**
+
+这就是「配置了却用不了」的典型原因。本程序在状态栏会把 `direct` 用红色标出来。
+
+---
+
+## 用法
+
+### 图形界面
+
+```powershell
+.\dist\V2rayNSwitch.exe
+```
+
+### 命令行
+
+```powershell
+.\dist\V2rayNSwitch.exe --status      # 状态速览（只读）
+.\dist\V2rayNSwitch.exe --version
+.\dist\V2rayNSwitch.exe --help
+```
+
+`--status` 会打印你机器的真实 v2rayN 状态，例如：
+
+```
+v2rayN 目录:  D:\安装包\梯子
+guiNConfig:   D:\安装包\梯子\guiConfigs\guiNConfig.json
+binConfig:    D:\安装包\梯子\binConfigs\config.json
+控制接口:     http://127.0.0.1:30813
+内核版本:     velo-0.1  rev=edbc96fd
+
+模式:         global
+当前节点:     美国1075原生优化   (共 144 个)
+出口端口:     30808
+DNS:          国内 (223.5.5.5, 119.29.29.29, tcp://119.29.29.29)
+TUN 配置:     关闭
+TUN 网卡:     (不存在)
+系统代理:     开 127.0.0.1:30808
+出口 IP:      112.23.*.*  CN Nanjing
+
+代理是否生效: 是
+```
+
+### 编译
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+```
+
+---
+
+## 配置文件位置
+
+| 项 | 路径 |
+|---|---|
+| 本程序设置 | `%LOCALAPPDATA%\V2rayNSwitch\settings.ini` |
+| v2rayN 安装目录 | `D:\安装包\梯子`（自动探测，或用 `V2RAYN_HOME` 环境变量指定）|
+| v2rayN GUI 配置 | `<v2rayN>\guiConfigs\guiNConfig.json` |
+| v2rayN 内核配置 | `<v2rayN>\binConfigs\config.json`（ini 风格，不是 JSON）|
+
+---
+
+## 写配置时改的是哪些字段
+
+| 动作 | 改的位置 |
+|---|---|
+| 开 TUN | `guiNConfig.json` → `TunModeItem.EnableTun` |
+| 开 DNS 分路 | `guiNConfig.json` → `VeloDNSItem.SplitDnsEnabled` |
+| 国内 DNS | `VeloDNSItem.DomesticServers = 223.5.5.5, 119.29.29.29` |
+| 海外 DNS | `VeloDNSItem.ForeignServers = https://dns.google/dns-query, https://1.1.1.1/dns-query` |
+| 切节点 | **走 API**：`PUT /proxies/proxy {"name":...}`（改文件无效，节点状态在内核内存里）|
+| 切模式 | **走 API**：`PATCH /configs {"mode":"rule"}` |
+
+**改完 `guiNConfig.json` 不会立刻生效** —— v2rayN 需要重载（在界面里切一次模式，或右键托盘「重启内核」）。本程序**不会自动重启 v2rayN**（它管着节点和订阅，杀它风险大）。
+
+---
+
+## 从旧项目继承的
+
+| 模块 | 说明 |
+|---|---|
+| `Util.cs` / `Design.cs` / `UiKit.cs` / `Widgets.cs` | UI 基础 |
+| `DnsLeakProbe.cs` | DNS 泄漏检测 |
+| `IpRisk.cs` / `Scamalytics.cs` | IP 风险画像 |
+| `WebRtcProbe.cs` | WebRTC 泄漏 |
+| `Snapshot.cs` | 环境快照 |
+| `Ipv6.cs` / `NodeScan.cs` / `Mihomo.cs` | 节点体检、IPv6 |
+
+**17 个文件原样复用**，只改了命名空间。
+
+新写的有 4 个：
+
+| 文件 | 作用 |
+|---|---|
+| `V2Config.cs` | 定位 v2rayN、读写 `guiNConfig.json` 和 `binConfigs\config.json` |
+| `VeloApi.cs` | velocore 的 HTTP 控制接口 |
+| `ClashApi.cs` | **兼容层** —— 签名同旧的 ClashApi，内部转给 VeloApi，这样 NodeScan/Mihomo 不用改 |
+| `Core.cs` | 从 `ClashSwitch.cs` 移植，改了 `Initialize` / `GetStatus` / `FindV2rayPort` / 进程名 |
+
+---
+
+## 目录
+
+```
+src/
+  Core.cs          主逻辑（~3900 行，从 ClashSwitch.cs 移植）
+  V2Config.cs      v2rayN 配置读写     ← 新增
+  VeloApi.cs       velocore API 客户端  ← 新增
+  ClashApi.cs      兼容层             ← 新增
+  MainForm.cs      主窗口
+  MainForm.Layout.cs
+  ...
+tools/
+  leakscan.ps1     脱敏扫描
+  patch-text*.ps1  移植时用的批量替换脚本（可删）
+build.ps1          编译
+dist/              输出
+```
+
+---
+
+## 已知限制
+
+- **只跑 v2rayN** —— 不认 Clash / Clash Verge
+- **v2rayN 目录靠探测** —— 找不到就用 `V2RAYN_HOME` 环境变量指定
+- **改了 `guiNConfig.json` 要手动重载** —— 本程序不自动重启 v2rayN
+- **`--node-scan` 依赖控制接口** —— v2rayN 默认开着，不用像 Clash 那样手工开启
+- **节点类型 MASQUE** —— velocore 特有（mihomo 的 masque 是 WARP 风格，字段不一样）
+
+---
+
+## 版本
+
+`1.0.0` —— 首版移植，从 clash-switch 4.9.6 派生。
