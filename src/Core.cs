@@ -1331,8 +1331,6 @@ namespace V2rayNSwitch
                 tun["EnableTun"] = proxy;
                 if (proxy)
                 {
-                    // 与这台机器上 Clash 时代的设置对齐：
-                    // v2rayN 的字段名和 Clash 不一样
                     tun["AutoRoute"] = true;
                     tun["StrictRoute"] = true;
                 }
@@ -1347,7 +1345,6 @@ namespace V2rayNSwitch
                         dns["DomesticServers"] = "223.5.5.5, 119.29.29.29";
                     if (!HasValue(dns, "ForeignServers"))
                         dns["ForeignServers"] = "https://dns.google/dns-query, https://1.1.1.1/dns-query";
-                    // Servers 不分路时用的主 DNS —— 保持海外加密
                     dns["Servers"] = V2DnsForeign;
                 }
                 else
@@ -1367,10 +1364,46 @@ namespace V2rayNSwitch
             log("v2rayN GUI 配置已写入（" + (proxy ? "代理模式" : "本地直连模式") + "）");
             log("  TUN      = " + (proxy ? "开启" : "关闭"));
             log("  DNS 分路 = " + (proxy ? "开启（国外走加密）" : "关闭（用国内 DNS）"));
-            log("");
-            log("  ⚠ 这两项要 v2rayN 重新加载内核才生效 ——");
-            log("    在 v2rayN 界面里点一下「重启内核」，或者手动切一次模式。");
-            log("    本程序不会自动重启 v2rayN（改了它的设置又杀它，容易把状态搞乱）。");
+
+            // ---- 光是改 guiNConfig.json 不会立刻生效 ----
+            //
+            // 实测（2026-12-15）：
+            //   guiNConfig.json 写 EnableTun=true → 内核的 tun 还是 false，
+            //   直到用户在 v2rayN 界面里点一下、或 v2rayN 自己重载。
+            //
+            // 而 **PATCH /configs {"tun":{"enable":true}} → 204，立刻生效**。
+            // 所以这里顺手用 API 把运行时也切过去 —— 用户不用再去点 v2rayN。
+            //
+            // 系统代理也一样：写 SystemProxyItem.SysProxyType 不会让注册表变，
+            // 那是 v2rayN GUI 切换时才做的。我们直接改注册表（SetSystemProxy）。
+            if (!string.IsNullOrEmpty(VeloApi.Base))
+            {
+                var tunBody = "{\"tun\":{\"enable\":" + (proxy ? "true" : "false") + "}}";
+                try
+                {
+                    var code = VeloApi.PatchConfigs(tunBody);
+                    if (code >= 200 && code < 300)
+                        log("  运行时 TUN 已切 → " + (proxy ? "开" : "关") + "（PATCH /configs，立即生效）");
+                    else
+                        log("  [!!] 运行时切换 TUN 失败 (HTTP " + code + ")，去 v2rayN 里手动切一次");
+                }
+                catch (Exception ex)
+                {
+                    log("  [!!] 运行时切换 TUN 出错: " + ex.Message);
+                }
+            }
+
+            // 系统代理：v2rayN 的开关是它自己的（SysProxyType），
+            // 但要它自己把注册表改掉得重载 GUI。我们直接改注册表，立即生效。
+            try
+            {
+                SetSystemProxy(proxy, log);
+            }
+            catch (Exception ex)
+            {
+                log("  [!!] 改系统代理失败: " + ex.Message);
+            }
+
             return true;
         }
 
@@ -3167,6 +3200,74 @@ namespace V2rayNSwitch
                     try { Console.Out.Flush(); } catch { }
                     Environment.Exit(0);
                 }
+
+                // ---- 应用模式（不等价于 GUI 的按钮：这里只做配置那一步）----
+                //
+                // 用途：
+                //   1. 验证 WriteV2Config 的效果（GUI 按钮要点击才能测）
+                //   2. 用户想写脚本批处理时用
+                //
+                // 做的是：写 guiNConfig.json + PATCH /configs（TUN 即时生效）
+                //        + 设置系统代理
+                //
+                // 不做的：时区 / 浏览器语言 / 网卡 DNS —— 那些是 GUI 的完整
+                // 流程（RunSwitch）才做的，要管理员权限、可能关浏览器。
+                if (a == "--apply")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+
+                    var which = args.Length > 1 ? args[1].ToLowerInvariant() : "";
+                    if (which != "proxy" && which != "local")
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("  用法: V2rayNSwitch.exe --apply proxy|local");
+                        Console.WriteLine("    proxy  开 TUN + 开分路 DNS（国外走加密 DNS）+ 开系统代理");
+                        Console.WriteLine("    local  关 TUN + 关分路 DNS（改回国内）+ 关系统代理");
+                        Console.WriteLine();
+                        Console.WriteLine("  只改 v2rayN 配置 / 运行时 TUN / 系统代理。");
+                        Console.WriteLine("  不动时区、浏览器语言、网卡 DNS —— 那些走 GUI 的按钮。");
+                        Console.WriteLine();
+                        Environment.ExitCode = 2;
+                        return;
+                    }
+
+                    var mode = which == "proxy" ? SwitchMode.Proxy : SwitchMode.Local;
+                    Console.WriteLine();
+                    Console.WriteLine("  === 应用 " + (mode == SwitchMode.Proxy ? "代理模式" : "本地直连模式") + " ===");
+                    Console.WriteLine();
+
+                    var ok = Core.WriteV2Config(mode, m => Console.WriteLine("  " + m));
+                    Console.WriteLine();
+                    if (ok)
+                    {
+                        // 读回来确认
+                        var rc = VeloApi.GetConfigs();
+                        if (rc != null)
+                        {
+                            Console.WriteLine("  验证（运行时）：");
+                            Console.WriteLine("    TUN  = " + (rc.TunEnabled ? "开" : "关"));
+                            Console.WriteLine("    模式 = " + rc.Mode);
+                        }
+                        var reg = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                            @"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+                        if (reg != null)
+                        {
+                            using (reg)
+                            {
+                                var pe = reg.GetValue("ProxyEnable");
+                                Console.WriteLine("    系统代理 = "
+                                    + ((pe != null && Convert.ToInt32(pe) != 0) ? "开 " + reg.GetValue("ProxyServer") : "关"));
+                            }
+                        }
+                        Environment.ExitCode = 0;
+                    }
+                    else
+                    {
+                        Environment.ExitCode = 1;
+                    }
+                    return;
+                }
                 if (a == "--selftest")
                 {
                     // 请求占用的线程池线程是前台线程，进程要等它们跑完才能退。
@@ -3800,10 +3901,41 @@ namespace V2rayNSwitch
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new MainForm());
+
+                // 诊断：如果 V2NSWITCH_TRACE 环境变量设了，就在启动各步写标记文件。
+                // 用来定位「窗口不显示」这类问题 —— 到底是 MainForm 构造挂了、
+                // Load 挂了、还是 Application.Run 根本没走到。
+                var tracePath = Environment.GetEnvironmentVariable("V2NSWITCH_TRACE");
+                if (!string.IsNullOrEmpty(tracePath))
+                {
+                    System.IO.File.AppendAllText(tracePath,
+                        DateTime.Now.ToString("HH:mm:ss.fff") + "  before new MainForm\r\n");
+                }
+
+                var form = new MainForm();
+
+                if (!string.IsNullOrEmpty(tracePath))
+                {
+                    System.IO.File.AppendAllText(tracePath,
+                        DateTime.Now.ToString("HH:mm:ss.fff") + "  after new MainForm, Visible=" + form.Visible + "\r\n");
+                }
+
+                Application.Run(form);
+
+                if (!string.IsNullOrEmpty(tracePath))
+                {
+                    System.IO.File.AppendAllText(tracePath,
+                        DateTime.Now.ToString("HH:mm:ss.fff") + "  after Application.Run\r\n");
+                }
             }
             catch (Exception ex)
             {
+                var tracePath2 = Environment.GetEnvironmentVariable("V2NSWITCH_TRACE");
+                if (!string.IsNullOrEmpty(tracePath2))
+                {
+                    System.IO.File.AppendAllText(tracePath2,
+                        DateTime.Now.ToString("HH:mm:ss.fff") + "  EXCEPTION: " + ex + "\r\n");
+                }
                 MessageBox.Show("程序启动失败：\n\n" + ex.ToString(), "错误",
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }

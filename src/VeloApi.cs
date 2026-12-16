@@ -306,6 +306,7 @@ namespace V2rayNSwitch
         /// 内核按 direct 处理，等于没走代理。
         /// 用户说「配置了用不了」多半就是这个状态。
         /// </summary>
+        /// <summary>切模式。实测 PATCH /configs body {"mode":"rule"} → 204。</summary>
         public static bool SetMode(string mode, out string error)
         {
             error = "";
@@ -318,6 +319,29 @@ namespace V2rayNSwitch
                 return false;
             }
             catch (Exception ex) { error = ex.Message; return false; }
+        }
+
+        /// <summary>
+        /// 直接 PATCH /configs（任意 JSON 片段）。返回 HTTP 状态码。
+        ///
+        /// ## 实测（2026-12-15）
+        ///
+        ///   PATCH /configs {"tun":{"enable":true}}   → 204，**立刻生效**
+        ///   PATCH /configs {"tun":{"enable":false}}  → 204，立刻生效
+        ///   PATCH /configs {"mode":"rule"}           → 204，立刻生效
+        ///
+        /// **这比改 guiNConfig.json 强太多了**：
+        /// 改文件后 v2rayN 不会自动重载（要用户去界面点一下），
+        /// 而 PATCH 是即时生效的。
+        ///
+        /// 注意：PATCH 改的是**运行时**，不写回 guiNConfig.json ——
+        /// v2rayN 下次重启会读 guiNConfig 覆盖掉。所以两处都要改
+        /// （调用方 Core.WriteV2Config 就是这么做的）。
+        /// </summary>
+        public static int PatchConfigs(string jsonBody)
+        {
+            try { return HttpCode("PATCH", Base + "/configs", jsonBody); }
+            catch (Exception ex) { LastError = ex.Message; return 0; }
         }
 
         // ---------------------------------------------------------------

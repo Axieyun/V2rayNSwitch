@@ -16,16 +16,41 @@ namespace V2rayNSwitch
         // =====================================================================
         async void OnLoaded(object sender, EventArgs e)
         {
+            // 诊断用：V2NSWITCH_TRACE 环境变量指定文件时记录各步耗时。
+            // 用来定位「窗口不显示」——通常是 Load 里同步阻塞导致
+            // Windows 没机会 ShowWindow（Show 要等 Load 返回）。
+            var tracePath = Environment.GetEnvironmentVariable("V2NSWITCH_TRACE");
+            Action<string> tr = m =>
+            {
+                if (string.IsNullOrEmpty(tracePath)) return;
+                try
+                {
+                    System.IO.File.AppendAllText(tracePath,
+                        DateTime.Now.ToString("HH:mm:ss.fff") + "  OnLoaded: " + m + "\r\n");
+                }
+                catch { }
+            };
+
+            tr("start");
+
             Log("正在探测 v2rayN 路径…", Skin.Cur.TextMuted);
             Core.Initialize(msg => Log(msg, Skin.Cur.TextMuted));
+            tr("after Initialize");
 
             SyncUiFromSettings();
+            tr("after SyncUiFromSettings");
             SetupToolTips();
+            tr("after SetupToolTips");
             InitTray();
+            tr("after InitTray");
             ApplyWindowCorners();
+            tr("after ApplyWindowCorners");
             RenderExit();
+            tr("after RenderExit");
             RefreshStatus();
+            tr("after RefreshStatus");
             RefreshIpv6Label();
+            tr("after RefreshIpv6Label");
 
             // 初始化用户意图。
             //
@@ -924,12 +949,43 @@ namespace V2rayNSwitch
         // IPv6 开关
         // =====================================================================
 
-        /// <summary>刷新 IPv6 状态显示</summary>
+        /// <summary>
+        /// 刷新 IPv6 状态显示。
+        ///
+        /// ## ⚠️ 必须异步（v1.0.1 修）
+        ///
+        /// `Ipv6.Get()` 会做 **IPv6 出网探测**（`QueryPublicV6` → HttpGet，
+        /// 有 6 秒超时）。**实测这台机器上要 21.3 秒** —— DNS 解析 + 每源各 6 秒。
+        ///
+        /// 原来它在 `OnLoaded` 里被**同步调用**。WinForms 要等 Load 返回
+        /// 才会 ShowWindow，于是：**窗口 21 秒不出现**（hwnd=0），
+        /// 用户以为程序没起来，连点了好几次。
+        ///
+        /// 现在改成：后台线程拿数据，回到 UI 线程只更新文字。
+        /// 调用方（OnLoaded / 按钮）不用改 —— 签名还是 void。
+        /// </summary>
         void RefreshIpv6Label()
         {
+            var ignored = RefreshIpv6LabelAsync();
+        }
+
+        async System.Threading.Tasks.Task RefreshIpv6LabelAsync()
+        {
+            Ipv6.Status s;
             try
             {
-                var s = Ipv6.Get();
+                // Ipv6.Get() 在后台线程跑 —— 绝不放在 UI 线程上
+                s = await System.Threading.Tasks.Task.Run(() => Ipv6.Get());
+            }
+            catch
+            {
+                if (!IsDisposed) { _lblV6.Text = "(读取失败)"; _lblV6.ForeColor = Skin.Cur.TextMuted; }
+                return;
+            }
+
+            if (IsDisposed || Disposing || !IsHandleCreated) return;
+            try
+            {
                 if (s.GlobalDisabled)
                 {
                     _lblV6.Text = "全局已禁用";
@@ -947,11 +1003,7 @@ namespace V2rayNSwitch
                     _lblV6.ForeColor = Skin.Cur.Warning;
                 }
             }
-            catch
-            {
-                _lblV6.Text = "(读取失败)";
-                _lblV6.ForeColor = Skin.Cur.TextMuted;
-            }
+            catch { }
         }
 
         static string ShortenV6(string ip)

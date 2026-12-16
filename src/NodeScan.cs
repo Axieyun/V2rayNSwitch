@@ -469,9 +469,28 @@ namespace V2rayNSwitch
             Thread.Sleep(350);
 
             var ip = Core.QueryIpOnly(IpBudgetMs);
+
+            // ---- 失败重试一次 ----
+            //
+            // 实测（2026-12-15 全量体检）：144 条里 51 条第一次「取不到出口 IP」，
+            // 但**手工切过去测是通的**（韩国1090原生 手工测 → 韩国 Osan）。
+            //
+            // 说明不是节点坏，是**切节点后立刻取 IP 太快**：
+            // 内核要重新建连接、DNS 要重新解析，350ms + 3.5s 预算不够。
+            //
+            // 处理：失败后等 1.5 秒再试一次（重新切 + 更长预算）。
+            // 这样 51 条失败的绝大部分应该能救回来。
             if (string.IsNullOrEmpty(ip))
             {
-                row.Note = "取不到出口 IP（线路可能不通）";
+                Thread.Sleep(1500);
+                ClashApi.Select(ep, group, node);
+                Thread.Sleep(500);
+                ip = Core.QueryIpOnly(IpBudgetMs + 2500);
+            }
+
+            if (string.IsNullOrEmpty(ip))
+            {
+                row.Note = "取不到出口 IP（重试后仍不通）";
                 Report(log, row, idx, total);
                 return row;
             }
