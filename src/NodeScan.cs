@@ -125,6 +125,24 @@ namespace V2rayNSwitch
             public string CountryCode = "";
             public string City = "";
 
+            /// <summary>
+            /// Cloudflare 的 GeoIP 判定（节点体检时实测拿到的 loc=）。
+            /// 和 CountryCode（ip-api 那套）不一致就标 ⚠ —— ChatGPT / Claude
+            /// 看的是 Cloudflare 这个。
+            /// </summary>
+            public string CfCountry = "";
+
+            /// <summary>Cloudflare 判定和地理库国家不一致</summary>
+            public bool GeoConflict
+            {
+                get
+                {
+                    return !string.IsNullOrEmpty(CfCountry)
+                        && !string.IsNullOrEmpty(CountryCode)
+                        && !string.Equals(CfCountry, CountryCode, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
             public IpRisk.Profile Local;
             public Scamalytics.Profile Sa;
             public Scamalytics.Cross Cross;
@@ -187,6 +205,9 @@ namespace V2rayNSwitch
                     else parts.Add("未知");
                 }
                 if (SameSubnetProxy) parts.Add("同段有代理池");
+                // GeoIP 冲突：地理库说这个地方，Cloudflare 说另一个地方 ——
+                // ChatGPT / Claude 看 Cloudflare。
+                if (GeoConflict) parts.Add("⚠CF判" + CfCountry.ToUpperInvariant());
                 return string.Join("·", parts.ToArray());
             }
 
@@ -534,6 +555,20 @@ namespace V2rayNSwitch
                 if (string.IsNullOrEmpty(row.City)) row.City = sa.City;
             }
 
+            // ---- Cloudflare GeoIP 判定（和地理库可能不一致）----
+            //
+            // 体检时逐个节点切过去实测，这时「当前出口」就是这条线的 IP ——
+            // 所以问 cdn-cgi/trace 得到的 loc 正是 Cloudflare 对它的判定。
+            // ChatGPT / Claude 用的是这个。
+            //
+            // 6 秒预算，失败就算了（不影响体检结论）。
+            try
+            {
+                var cf = ClaudeExit.ProbeCfLoc();
+                if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
+            }
+            catch { }
+
             Report(log, row, idx, total);
             return row;
         }
@@ -638,6 +673,15 @@ namespace V2rayNSwitch
                 if (string.IsNullOrEmpty(row.CountryCode)) row.CountryCode = sa.CountryCode;
                 if (string.IsNullOrEmpty(row.City)) row.City = sa.City;
             }
+
+            // 跟随模式也顺便问一下 Cloudflare 的判定（同样是当前出口）
+            try
+            {
+                var cf = ClaudeExit.ProbeCfLoc();
+                if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
+            }
+            catch { }
+
             return row;
         }
 

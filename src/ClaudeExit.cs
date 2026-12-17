@@ -180,6 +180,38 @@ namespace V2rayNSwitch
             catch { return url; }
         }
 
+        /// <summary>
+        /// 只查 **Cloudflare 的 GeoIP 判定**（`loc=`），不带其它任何事。
+        ///
+        /// 为什么需要它：同一个 IP，ip-api / ipwhois / geojs 说一个国家，
+        /// Cloudflare 可能说另一个（实测某巴西节点（地理库 → BR，CF → US））。
+        /// **ChatGPT / Claude 用的是 Cloudflare 这一份** —— 所以「选了巴西节点
+        /// 却显示美元」就是这里不一致。
+        ///
+        /// 给节点体检和 IP 画像用（它们各自有出口 IP，只需要 CF 的 loc）。
+        /// 预算 6 秒，失败返回空串 —— 不影响主流程。
+        /// </summary>
+        public static string ProbeCfLoc()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            const int budgetMs = 6000;
+            foreach (var url in TraceUrls)
+            {
+                var remain = budgetMs - (int)sw.ElapsedMilliseconds;
+                if (remain < 1200) break;
+                try
+                {
+                    var txt = Core.HttpGet(url, Math.Min(4000, remain));
+                    if (string.IsNullOrEmpty(txt) || !txt.Contains("ip=")) continue;
+                    var loc = Field(txt, "loc");
+                    if (!string.IsNullOrEmpty(loc))
+                        return loc.ToLowerInvariant();
+                }
+                catch { }
+            }
+            return "";
+        }
+
         // -----------------------------------------------------------------
 
         /// <summary>格式化输出（多行）</summary>

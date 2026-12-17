@@ -54,6 +54,37 @@ namespace V2rayNSwitch
             public string Rdns = "";
             public string Source = "";
 
+            /// <summary>
+            /// Cloudflare 的 GeoIP 判定（`/cdn-cgi/trace` 的 `loc=`）。
+            ///
+            /// **不是**这个类自己查的 —— 由调用方（--ip-risk / 节点体检）额外探测
+            /// 后填进来。两个 GeoIP 库对同一个 IP 可能给出不同国家
+            /// （实测某巴西节点：ip-api → BR，Cloudflare → US）。
+            ///
+            /// ChatGPT / Claude 看的是 Cloudflare 这个，所以**两边不一致要标出来**。
+            /// </summary>
+            public string CfCountry = "";
+
+            /// <summary>Cloudflare 判定和本类的 CountryCode 不一致</summary>
+            public bool GeoConflict
+            {
+                get
+                {
+                    return !string.IsNullOrEmpty(CfCountry)
+                        && !string.IsNullOrEmpty(CountryCode)
+                        && !string.Equals(CfCountry, CountryCode, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            /// <summary>冲突说明；没冲突返回空串</summary>
+            public string GeoConflictText()
+            {
+                if (!GeoConflict) return "";
+                return "Cloudflare 判 " + CfCountry.ToUpperInvariant()
+                     + "，地理库判 " + CountryCode.ToUpperInvariant()
+                     + " —— ChatGPT/Claude 按 " + CfCountry.ToUpperInvariant() + " 算";
+            }
+
             public bool IsDatacenter;
             public bool IsResidential;
             public bool IsVpn;
@@ -572,6 +603,10 @@ namespace V2rayNSwitch
             sb.AppendLine("  IP        " + p.Ip);
             if (!string.IsNullOrEmpty(p.Country))
                 sb.AppendLine("  位置      " + p.Country + " " + p.Region + " " + p.City);
+            // GeoIP 冲突：两个库对这个 IP 的归属国说法不同 ——
+            // ChatGPT / Claude 用的是 Cloudflare 那一份。
+            if (p.GeoConflict)
+                sb.AppendLine("  ⚠ 地区冲突  " + p.GeoConflictText());
             sb.AppendLine("  属性      " + p.Summary());
 
             if (!string.IsNullOrEmpty(p.Asn))

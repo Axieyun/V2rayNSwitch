@@ -40,6 +40,45 @@ namespace V2rayNSwitch
         public string Hint = "";
         public long IpMs;    // 取 IP 阶段耗时
         public long GeoMs;   // 查地理位置阶段耗时
+
+        // ---- 地理判定冲突 ----
+        //
+        // Cloudflare 的 loc（ChatGPT / Claude 用它判断地区）和 IP 地理库
+        // （ip-api / ipwhois / geojs）给出的国家**可能不一样**。
+        //
+        // 实测（2026-12-17，某巴西节点）：
+        //   ip-api / ipwhois / geojs → Brazil
+        //   ipinfo + Cloudflare      → US
+        // → ChatGPT 给美元定价。程序原来把两个源的字段拼在一起，
+        //   显示成「US Alvinlândia」这种根本不存在的组合。
+        //
+        // 现在：Country 仍取 Claude 那套（Cloudflare loc），
+        // 但把冲突**显式记下来**，界面上标出来。
+        public string CfCountry = "";      // Cloudflare 判定的国家（loc=）
+        public string GeoCountry = "";     // IP 地理库判定的国家
+
+        /// <summary>两个来源的国家不一致（且都非空）</summary>
+        public bool GeoConflict
+        {
+            get
+            {
+                return !string.IsNullOrEmpty(CfCountry)
+                    && !string.IsNullOrEmpty(GeoCountry)
+                    && !string.Equals(CfCountry, GeoCountry, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        /// <summary>
+        /// 冲突时给一行说明；没冲突返回空串。
+        /// 例：「Cloudflare 判 US，地理库判 BR —— ChatGPT/Claude 按 US 算」
+        /// </summary>
+        public string GeoConflictText()
+        {
+            if (!GeoConflict) return "";
+            return "Cloudflare 判 " + CfCountry.ToUpperInvariant()
+                 + "，地理库判 " + GeoCountry.ToUpperInvariant()
+                 + " —— ChatGPT/Claude 按 " + CfCountry.ToUpperInvariant() + " 算";
+        }
     }
 
     public enum SwitchMode { Proxy, Local }
@@ -666,6 +705,11 @@ namespace V2rayNSwitch
                         result.City = string.IsNullOrEmpty(ce.GeoCity) ? ce.Colo : ce.GeoCity;
                         result.Timezone = "";
                         result.Source = "Claude 出口";
+
+                        // 记下两边的国家判定 —— 不一样就说明这个 IP 在不同
+                        // GeoIP 库里归属不同（ChatGPT/Claude 看 Cloudflare）。
+                        result.CfCountry = (ce.CfCountry ?? "").ToUpperInvariant();
+                        result.GeoCountry = (ce.GeoCountry ?? "").ToUpperInvariant();
 
                         // 时区按国家推
                         var tz = Data.TzForCountry(result.Country);
@@ -3275,7 +3319,13 @@ namespace V2rayNSwitch
 
                     var ex = Core.GetExitInfo(null, null);
                     if (ex != null && ex.Ok)
+                    {
                         Console.WriteLine("  出口 IP:      " + Core.MaskIp(ex.Ip) + "  " + ex.Country + " " + ex.City);
+                        // 地理判定冲突（Cloudflare 和地理库说法不同）——
+                        // 这直接决定 ChatGPT / Claude 按哪个国家给你定价/判定地区
+                        if (ex.GeoConflict)
+                            Console.WriteLine("  ⚠ 地区冲突:   " + ex.GeoConflictText());
+                    }
                     else
                         Console.WriteLine("  出口 IP:      取不到");
 
@@ -3518,6 +3568,19 @@ namespace V2rayNSwitch
                     Console.WriteLine();
 
                     var prof = IpRisk.Query(targetIp);
+
+                    // ---- Cloudflare 的 GeoIP 判定（和地理库可能不一致）----
+                    //
+                    // ChatGPT / Claude 用的是 Cloudflare 这一份。
+                    // 只查「当前出口」的 CF 判定有意义 —— 查任意 IP 时没人能给出
+                    // 「Cloudflare 会把这个 IP 判成哪」这个信息（CF 只回显请求方的）。
+                    // 所以：只有当 targetIp 就是当前出口时才探测。
+                    var curIp = Core.QueryIpOnly(4000);
+                    if (!string.IsNullOrEmpty(curIp) && curIp == targetIp)
+                    {
+                        var cf = ClaudeExit.ProbeCfLoc();
+                        if (!string.IsNullOrEmpty(cf)) prof.CfCountry = cf.ToUpperInvariant();
+                    }
                     var text = IpRisk.Format(prof);
 
                     // 第二个独立数据源（Scamalytics）—— 两个结论并排看
