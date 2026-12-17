@@ -305,7 +305,7 @@ namespace V2rayNSwitch
             return r;
         }
 
-        /// <summary>写诊断日志到 %LOCALAPPDATA%\ClashSwitch\autoheal.log</summary>
+        /// <summary>写诊断日志到 %LOCALAPPDATA%\V2rayNSwitch\autoheal.log</summary>
         static void DebugLog(string msg)
         {
             try

@@ -1943,7 +1943,7 @@ namespace V2rayNSwitch
                 // 只有确实更新才提示
                 Log("", Skin.Cur.TextMuted);
                 Log("发现新版本 " + latest + "（当前 " + Core.Version + "）", Skin.Cur.Info);
-                Log("  https://github.com/Axieyun/clash-switch/releases/latest", Skin.Cur.TextMuted);
+                Log("  https://github.com/Axieyun/V2rayNSwitch/releases/latest", Skin.Cur.TextMuted);
             }
             catch { }
         }

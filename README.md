@@ -193,12 +193,91 @@ dist/              输出
 
 - **只跑 v2rayN** —— 不认 Clash / Clash Verge
 - **v2rayN 目录靠探测** —— 找不到就用 `V2RAYN_HOME` 环境变量指定
-- **改了 `guiNConfig.json` 要手动重载** —— 本程序不自动重启 v2rayN
+- **改了 `guiNConfig.json` 要重载才生效** —— 但 `PATCH /configs` 可以立即生效，`--apply` 走的就是这条路
 - **`--node-scan` 依赖控制接口** —— v2rayN 默认开着，不用像 Clash 那样手工开启
 - **节点类型 MASQUE** —— velocore 特有（mihomo 的 masque 是 WARP 风格，字段不一样）
 
 ---
 
+## 修复记录
+
+### 1.0.1（2026-12-16）—— 移植后踩到的四个坑
+
+#### TUN 网卡识别：velocore 的网卡叫 **`Velo`**
+
+状态栏一直显示「TUN 配置已开启，但网卡不存在」，还提示「去 v2rayN 里把 TUN 关掉再打开」——**其实 TUN 好好的**。
+
+原因：第一版只认 5 个关键词（`Clash` / `Mihomo` / `Meta` / `wintun` / `velocore`），而 velocore 建的 TUN 网卡叫 **`Velo`** —— 一个都不匹配。它的 `NetworkInterfaceType` 还是 **53**（.NET 枚举里没定义的原始值），既不是 `Tunnel` 也不是 `Ethernet`。
+
+修法：**名称和描述都匹配**（描述是 `Velo Tunnel`，含 `TUN`），再加 `n == "Velo"` 精确匹配。
+
+#### 节点体检：只测 24 条（本来有 144 条）
+
+`MaxNodes = 24` 是写死的。Clash 时代只有 15 个节点，24 够用；**v2rayN 有 144 个**，24 只测了 1/6，漏掉真正好的节点（比如 `香港198优化` 干净住宅 45ms）。
+
+改：`MaxNodes = 0` 表示不测上限，`BudgetMs` 从 4 分钟提到 30 分钟，候选多时提示预计耗时 + 可随时点「取消」。
+
+**实测全量 144 条**，约 4.4 秒/条，总耗时 14 分钟。
+
+#### 节点体检：读不到节点列表
+
+`NodeScan` 的主路径是 `RunFromConfig()` —— 读 Clash 的 `config.yaml` 的 `proxies:` 段。**v2rayN 没有这个**（节点在 `binConfigs\velo-nodes.conf`，ini 风格，协议是 masque/mieru，mihomo 不认）。
+
+改成先走控制接口（`NodeScan.Run()`），失败才回退读文件。
+
+还有一个连带问题：`pickGroup` 在 `mode=global` 时固定选 `GLOBAL` 组 —— 但 v2rayN 的 `GLOBAL` 组只有 `[proxy, DIRECT, REJECT]`（`proxy` 是**子组**）。于是 candidates 被 `IsGroup` 全滤掉 → 「组 GLOBAL 里没有可测的节点」。
+修：数一下 GLOBAL 组里有多少「**既不是组、也不是 direct/reject**」的成员，有才用 GLOBAL，否则回落到 `proxy` 组。
+
+#### 窗口 21 秒不出现
+
+启动后窗口迟迟不显示（`hwnd=0`，进程活着、CPU 正常）——用户以为程序没起来。
+
+根因：`RefreshIpv6Label()` 在 `OnLoaded` 里**同步调用** `Ipv6.Get()`，而 `Ipv6.Get()` 会做 IPv6 出网探测（`QueryPublicV6` → HttpGet，每源 6 秒超时）—— **实测 21.3 秒**。
+
+WinForms 要等 `Load` 返回才 `ShowWindow`，于是窗口 21 秒后才出来。
+
+**这不是 1.0.0 引入的** —— 回退到最初提交同样如此（一直都有）。
+修：`RefreshIpv6Label` 改 `async`，`Ipv6.Get()` 丢 `Task.Run`，回 UI 线程只更新文字。修后 **3 秒**窗口就出现。
+
+排查用的手段：`V2NSWITCH_TRACE=<file>` 环境变量 —— 启动各步写时间戳。没有这个就只能瞎猜。
+
+#### `--apply` 命令 + 运行时 PATCH
+
+原来 `WriteV2Config` 只是写 `guiNConfig.json`，但 **v2rayN 不会自动重载** —— 设置了 TUN/DNS 要用户去界面点一下才生效。
+
+实测发现 `PATCH /configs {"tun":{"enable":true}}` → 204，**立刻生效**。所以现在两处都写：
+
+| 层 | 什么时候生效 |
+|---|---|
+| `guiNConfig.json` | v2rayN 重启后 |
+| `PATCH /configs` | **立刻** |
+
+顺带把 `SetSystemProxy` 接上了（从 Clash 版继承过来时定义着却没有调用点），系统代理直接改注册表。
+
+新增命令：
+
+```powershell
+V2rayNSwitch.exe --apply proxy    # 开 TUN + 开分路 DNS + 开系统代理
+V2rayNSwitch.exe --apply local    # 反向
+```
+
+#### 更新检查指向了旧仓库
+
+启动会提示：
+
+```
+发现新版本 4.9.6（当前 1.0.0）
+  https://github.com/Axieyun/clash-switch/releases/latest
+```
+
+那个 `4.9.6` 是 **Clash 版的版本号**，跟这个项目完全无关 —— 照搬旧项目的 URL 忘了改。
+
+改成 `Axieyun/V2rayNSwitch`。
+
+---
+
 ## 版本
 
-`1.0.0` —— 首版移植，从 clash-switch 4.9.6 派生。
+`1.0.1` —— 移植 + 上面四个坑的修复。
+
+从 [clash-switch](https://github.com/Axieyun/clash-switch) 4.9.6 派生（那里面的 v4.6~4.9 记录是这个项目继承的历史教训，不是本项目的版本号）。

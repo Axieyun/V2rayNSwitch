@@ -330,7 +330,7 @@ namespace V2rayNSwitch
             return SettingsPath();
         }
 
-        public const string Version = "1.0.0";
+        public const string Version = "1.0.1";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
@@ -378,12 +378,17 @@ namespace V2rayNSwitch
         }
 
         // 查 GitHub 最新 release。失败静默 —— 网络不通不该打扰用户。
+        //
+        // ⚠ 仓库名字：这是 V2rayNSwitch，不是从前的 clash-switch。
+        //   原来照搬了旧项目的 URL，结果启动就提示「发现新版本 4.9.6
+        //   （当前 1.0.0）」—— 那个 4.9.6 是 Clash 版的版本号，跟这个
+        //   项目完全无关，纯属误导。
         public static async Task<string> GetLatestVersionAsync()
         {
             try
             {
                 var json = await Task.Run(() => HttpGet(
-                    "https://api.github.com/repos/Axieyun/clash-switch/releases/latest", 5000));
+                    "https://api.github.com/repos/Axieyun/V2rayNSwitch/releases/latest", 5000));
                 var m = Regex.Match(json, @"""tag_name""\s*:\s*""v?([^""]+)""");
                 return m.Success ? m.Groups[1].Value : null;
             }
