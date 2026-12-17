@@ -16,6 +16,7 @@
 - 浏览器语言对齐出口国家
 - WebRTC 防泄漏
 - 出口 IP / 风险画像 / 节点体检
+- 网段热度趋势（ip.net.coffee，看这个 /24 最近多热）
 
 ---
 
@@ -72,8 +73,20 @@ PATCH /configs          {"mode":"rule"}    → 204，切模式
 
 ```powershell
 .\dist\V2rayNSwitch.exe --status      # 状态速览（只读）
+.\dist\V2rayNSwitch.exe --heat        # 网段热度趋势（ip.net.coffee）
+.\dist\V2rayNSwitch.exe --ip-risk     # IP 风险画像（含网段热度）
 .\dist\V2rayNSwitch.exe --version
 .\dist\V2rayNSwitch.exe --help
+```
+
+`--heat` 示例（带回 ASCII 曲线）：
+
+```
+  网段热度  a.b.c.0/24   近 14 天
+    热度指数  18      变化  -7%      趋势  冷门
+    ▁▁▃▃▅▅██▆▆▄▄▁▁██▅▅▁▁▁▁▁▁▂▂▅▅
+    12/03                  12/16
+    峰值  14  2026-12-10（共 14 天）
 ```
 
 `--status` 会打印你机器的真实 v2rayN 状态，例如：
@@ -152,6 +165,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 | `Util.cs` / `Design.cs` / `UiKit.cs` / `Widgets.cs` | UI 基础 |
 | `DnsLeakProbe.cs` | DNS 泄漏检测 |
 | `IpRisk.cs` / `Scamalytics.cs` | IP 风险画像 |
+| `SubnetHeat.cs` | 网段热度趋势（ip.net.coffee /api/ipv2/heat） |
 | `WebRtcProbe.cs` | WebRTC 泄漏 |
 | `Snapshot.cs` | 环境快照 |
 | `Ipv6.cs` / `NodeScan.cs` / `Mihomo.cs` | 节点体检、IPv6 |

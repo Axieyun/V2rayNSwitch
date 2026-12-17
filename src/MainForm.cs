@@ -1180,7 +1180,10 @@ namespace V2rayNSwitch
                 // 两个源并发跑 —— 串行要 4 秒，并发只要 2 秒（慢的那个决定总时长）
                 var riskTask = Task.Run(() => IpRisk.Query(ip));
                 var saTask = Task.Run(() => Scamalytics.Query(ip));
-                await Task.WhenAll(new Task[] { riskTask, saTask });
+                // 网段热度也并发 —— 它要 3 秒，串行会把整个查询从 2 秒拖到 5 秒。
+                // 它挂了也不影响画像（Format 会打「不可用」，有缓存+熔断兜底）。
+                var heatTask = Task.Run(() => SubnetHeat.Query(ip));
+                await Task.WhenAll(new Task[] { riskTask, saTask, heatTask });
 
                 var prof = riskTask.Result;
                 var sa = saTask.Result;
@@ -1272,6 +1275,22 @@ namespace V2rayNSwitch
                     ? Skin.Cur.Danger
                     : (hint.StartsWith("中") ? Skin.Cur.Warning : Skin.Cur.Success);
                 Log("  风险评估  " + hint, hintColor);
+
+                // ---- 网段热度趋势（ip.net.coffee 的 /24 热度）----
+                //
+                // 放在最后 —— 它是「参考信息」不是「风险判定」。
+                // 数据在 heatTask 里早就取好了（和画像并发），这里只是打印。
+                try
+                {
+                    var heat = heatTask.Result;
+                    Log("", Skin.Cur.TextMuted);
+                    foreach (var ln in SubnetHeat.Format(heat).Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+                        Log(ln, Skin.Cur.TextMuted);
+                }
+                catch (Exception hex)
+                {
+                    LogWarn("  网段热度  查询失败: " + hex.Message);
+                }
             }
             catch (Exception ex)
             {

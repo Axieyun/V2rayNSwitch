@@ -3384,6 +3384,35 @@ namespace V2rayNSwitch
                         : (ClaudeExit.IsSupported(ce.EffectiveCountry) ? 0 : 2);
                     return;
                 }
+                // ---- 网段热度趋势（独立命令）----
+                //
+                // 数据来自 ip.net.coffee 的 /api/ipv2/heat/{ip}：
+                // 一个 /24 网段近 14 天的相对热度 + 指数 + 趋势标签。
+                //
+                // 和 --ip-risk 分开：heat 是「参考信息」不是「风险判定」，
+                // 挂了不该影响画像结论。
+                if (a == "--heat")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+
+                    var heatIp = args.Length > 1 ? args[1] : Core.QueryIpOnly();
+                    if (string.IsNullOrEmpty(heatIp))
+                    {
+                        Console.WriteLine("取不到 IP");
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+
+                    var h = SubnetHeat.Query(heatIp);
+                    Console.WriteLine();
+                    // Format() 在失败时已经会打印「网段热度 不可用（原因）」——
+                    // 这里不要再打一遍（之前 IPv6 的错误提示出现了两次）。
+                    Console.Write(SubnetHeat.Format(h));
+
+                    Environment.ExitCode = h.Ok ? 0 : 1;
+                    return;
+                }
                 if (a == "--ip-risk")
                 {
                     TryAttachConsole();
@@ -3423,6 +3452,11 @@ namespace V2rayNSwitch
                         foreach (var n in cross.Notes) text += "\n            · " + n;
                     // 最后一行必须是合成结论，不能是本地那半句（否则会和上面的等级自相矛盾）
                     text += "\n\n  风险评估  " + cross.Advice + "\n";
+
+                    // ---- 网段热度趋势（ip.net.coffee 的 /24 热度）----
+                    // 和画像一样走 SafeWrite（会脱敏 IP —— 热度里的 base 是 /24 前缀）
+                    var heat = SubnetHeat.Query(targetIp);
+                    text += "\n" + SubnetHeat.Format(heat);
 
                     Console.WriteLine(text);
 
@@ -3774,6 +3808,7 @@ namespace V2rayNSwitch
                     Console.WriteLine("  V2rayNSwitch.exe --webrtc-test  检测 WebRTC 泄漏");
                     Console.WriteLine("  V2rayNSwitch.exe --dns-leak     检测 DNS 泄露（-e 深度测试）");
                     Console.WriteLine("  V2rayNSwitch.exe --ip-risk [ip] 查询 IP 风险画像（机房/住宅/VPN/Tor，含 Scamalytics 交叉验证）");
+                    Console.WriteLine("  V2rayNSwitch.exe --heat [ip]    查网段热度趋势（ip.net.coffee，近 14 天 /24 热度曲线）");
                     Console.WriteLine("  V2rayNSwitch.exe --scamalytics [ip]  只查 Scamalytics 欺诈分（第二数据源）");
                     Console.WriteLine("  V2rayNSwitch.exe --node-test    节点体检：用配置文件里的凭据逐条实测出口 IP");
                     Console.WriteLine("  V2rayNSwitch.exe --node-scan    节点体检：逐条实测出口 IP，给出该用哪条");
