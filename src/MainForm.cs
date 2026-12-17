@@ -1379,10 +1379,19 @@ namespace V2rayNSwitch
                 // 网段热度也并发 —— 它要 3 秒，串行会把整个查询从 2 秒拖到 5 秒。
                 // 它挂了也不影响画像（Format 会打「不可用」，有缓存+熔断兜底）。
                 var heatTask = Task.Run(() => SubnetHeat.Query(ip));
-                await Task.WhenAll(new Task[] { riskTask, saTask, heatTask });
+                // Cloudflare 的 GeoIP 判定 —— 和地理库可能给不同国家。
+                // ChatGPT / Claude 看的是它。并发查，6 秒预算。
+                var cfTask = Task.Run(() => ClaudeExit.ProbeCfLoc());
+                await Task.WhenAll(new Task[] { riskTask, saTask, heatTask, cfTask });
 
                 var prof = riskTask.Result;
                 var sa = saTask.Result;
+                try
+                {
+                    var cf = cfTask.Result;
+                    if (prof != null && !string.IsNullOrEmpty(cf)) prof.CfCountry = cf.ToUpperInvariant();
+                }
+                catch { }
                 // 判「有没有拿到东西」不能只看 null：
                 // IpRisk.Query 失败时可能返回一个字段全空的对象，
                 // 那样 prof != null 但其实什么都没查到，会把「IP 位置 属性」
@@ -1408,6 +1417,9 @@ namespace V2rayNSwitch
                 Log("  IP        " + Core.MaskIp(prof.Ip), Skin.Cur.TextPrimary);
                 if (!string.IsNullOrEmpty(prof.Country))
                     Log("  位置      " + prof.Country + " " + prof.Region + " " + prof.City, Skin.Cur.TextSecondary);
+                // GeoIP 冲突 —— Cloudflare 和地理库说法不同（ChatGPT/Claude 看 CF）
+                if (prof.GeoConflict)
+                    Log("  ⚠ 地区冲突  " + prof.GeoConflictText(), Skin.Cur.Warning);
                 Log("  属性      " + prof.Summary(), attrColor);
                 if (!string.IsNullOrEmpty(prof.Asn))
                     Log("  ASN       " + prof.Asn + (string.IsNullOrEmpty(prof.AsOrg) ? "" : "  " + prof.AsOrg), Skin.Cur.TextSecondary);
