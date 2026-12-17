@@ -3441,7 +3441,7 @@ namespace V2rayNSwitch
                         {
                             var ep = ClashApi.Read();
                             Console.WriteLine("  v2rayN 控制接口本来就开着（v2rayN 生成 config.json 时");
-                            Console.WriteLine("  就会写 api-listen，不像 Clash 那样要手工打开）：");
+                            Console.WriteLine("  会写 api-listen，不用手工打开）：");
                             Console.WriteLine("    控制接口: " + (ep != null ? ep.Base : "(未读到)"));
                             Console.WriteLine();
                             Console.WriteLine("  不需要重启 —— 直接跑 --node-scan 就行。");
@@ -4010,59 +4010,54 @@ namespace V2rayNSwitch
             Console.WriteLine("  管理员权限: " + (Core.IsElevated() ? "有" : "无"));
             Console.WriteLine();
 
-            // 1. 读配置
-            Console.WriteLine("[1] 读 Clash 配置");
-            if (string.IsNullOrEmpty(Core.SppPath) || !File.Exists(Core.SppPath))
+            // 1. 读 v2rayN 配置
+            Console.WriteLine("[1] 读 v2rayN 配置");
+            if (string.IsNullOrEmpty(V2Config.GuiConfigPath) || !File.Exists(V2Config.GuiConfigPath))
             {
-                Console.WriteLine("  [XX] 找不到 shared_preferences.json");
+                Console.WriteLine("  [XX] 找不到 guiNConfig.json");
                 return 1;
             }
-            var size = new FileInfo(Core.SppPath).Length;
-            Console.WriteLine("  " + Core.SppPath);
+            var size = new FileInfo(V2Config.GuiConfigPath).Length;
+            Console.WriteLine("  " + V2Config.GuiConfigPath);
             Console.WriteLine("  " + Math.Round(size / 1024.0, 1) + " KB");
 
-            var raw = File.ReadAllText(Core.SppPath, Encoding.UTF8);
-            var outer = Util.ParseJson(raw);
-            if (outer == null) { Console.WriteLine("  [XX] 外层 JSON 解析失败"); return 1; }
-            var innerStr = outer["flutter.config"] as string;
-            var inner = Util.ParseJson(innerStr);
-            if (inner == null) { Console.WriteLine("  [XX] flutter.config 解析失败"); return 1; }
-            Console.WriteLine("  [OK] 外层 " + outer.Count + " 键 / 内层 " + inner.Count + " 键");
+            // 用 V2Config 自己的解析器（不是 ClashConfig 那套 shared_preferences）
+            string gerr; var gc = V2Config.ReadGui(out gerr);
+            if (gc == null) { Console.WriteLine("  [XX] guiNConfig 解析失败: " + gerr); return 1; }
+            Console.WriteLine("  [OK] 顶层 " + gc.Raw.Count + " 键");
+            Console.WriteLine("  Inbound 端口: " + gc.LocalPort + "  协议: " + (gc.Protocol ?? "(空)"));
+            Console.WriteLine("  TUN EnableTun: " + (gc.TunEnable ? "true" : "false")
+                              + "  AutoRoute: " + (gc.TunAutoRoute ? "true" : "false"));
+            Console.WriteLine("  SystemProxy SysProxyType: " + gc.SysProxyType);
 
-            var cc = inner["patchClashConfig"] as Dictionary<string, object>;
-            if (cc == null) { Console.WriteLine("  [XX] 没有 patchClashConfig"); return 1; }
-            Console.WriteLine("  [OK] patchClashConfig " + cc.Count + " 键");
-
-            var dns1 = cc.ContainsKey("dns") ? cc["dns"] as Dictionary<string, object> : null;
-            var tun1 = cc.ContainsKey("tun") ? cc["tun"] as Dictionary<string, object> : null;
-            var ns1 = Core.ToStrArray(dns1 != null && dns1.ContainsKey("nameserver") ? dns1["nameserver"] : null);
-            var stack1 = tun1 != null && tun1.ContainsKey("stack") ? Convert.ToString(tun1["stack"]) : null;
-            Console.WriteLine("  nameserver: " + (ns1 == null ? "(无)" : string.Join(", ", ns1)));
-            Console.WriteLine("  stack:      " + (stack1 ?? "(无)"));
-
-            // 2. 往返测试
+            // 2. 往返测试（只改内存，不落盘）
             Console.WriteLine();
             Console.WriteLine("[2] JSON 往返测试（只改内存，不落盘）");
-            var rt = Util.ParseJson(Util.SerializeJson(inner));
-            var cc2 = rt["patchClashConfig"] as Dictionary<string, object>;
-            var dns2 = cc2 != null && cc2.ContainsKey("dns") ? cc2["dns"] as Dictionary<string, object> : null;
-            var tun2 = cc2 != null && cc2.ContainsKey("tun") ? cc2["tun"] as Dictionary<string, object> : null;
+            var roundTrip = Util.ParseJson(Util.SerializeJson(gc.Raw));
+            if (roundTrip == null) { Console.WriteLine("  [XX] 往返后解析失败"); fails++; }
+            else if (roundTrip.Count == gc.Raw.Count)
+                Console.WriteLine("  [OK] 键数量一致（" + gc.Raw.Count + "）");
+            else { Console.WriteLine("  [XX] 键数量 " + gc.Raw.Count + " → " + roundTrip.Count); fails++; }
 
-            var ns2 = Core.ToStrArray(dns2 != null && dns2.ContainsKey("nameserver") ? dns2["nameserver"] : null);
-            var stack2 = tun2 != null && tun2.ContainsKey("stack") ? Convert.ToString(tun2["stack"]) : null;
+            // 内核配置（ini 风格）
+            Console.WriteLine();
+            Console.WriteLine("[2b] 读内核配置 binConfigs\\config.json");
+            string kerr; var kc = V2Config.ReadBin(out kerr);
+            if (kc == null) { Console.WriteLine("  [!!] " + kerr); fails++; }
+            else
+            {
+                Console.WriteLine("  [OK] mixed-listen = " + (kc.MixedListen ?? "(无)")
+                                  + "   mode = " + (kc.Mode ?? "(无)"));
+                Console.WriteLine("       TUN enable = " + (kc.TunEnable ? "true" : "false")
+                                  + "   api-listen = " + (kc.ApiListen ?? "(无)"));
+            }
 
-            if (ns1 != null && ns2 != null && string.Join("|", ns1) == string.Join("|", ns2))
-                Console.WriteLine("  [OK] nameserver 完整保留");
-            else { Console.WriteLine("  [XX] nameserver 丢失或不一致"); fails++; }
-
-            if (stack1 == stack2)
-                Console.WriteLine("  [OK] stack 一致");
-            else { Console.WriteLine("  [XX] stack 不一致: " + stack1 + " → " + stack2); fails++; }
-
-            // 顶层键数量
-            if (outer.Count == Util.ParseJson(Util.SerializeJson(outer)).Count)
-                Console.WriteLine("  [OK] 外层键数量不变");
-            else { Console.WriteLine("  [XX] 外层键数量变化"); fails++; }
+            // 控制接口
+            Console.WriteLine();
+            Console.WriteLine("[2c] 控制接口");
+            var velo = VeloApi.GetVersion();
+            if (velo == null) { Console.WriteLine("  [!!] 连不上 " + (VeloApi.Base ?? "(无地址)")); fails++; }
+            else Console.WriteLine("  [OK] " + VeloApi.Base + "  " + velo.Version + "  rev=" + velo.Revision);
 
             // 3. 出口探测
             Console.WriteLine();

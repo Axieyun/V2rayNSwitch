@@ -125,7 +125,7 @@ namespace V2rayNSwitch
             // 先读一遍磁盘上的，别用内存里的（内存里可能是刚改还没保存的）
             Core.LoadSettings();
             c.Add("settings.schema_version", Core.SettingsSchemaVersion.ToString(), "设置文件 schema 版本", false);
-            c.Add("settings.skip_restart", Core.SkipRestart ? "1" : "0", "改完不重启 Clash", false);
+            c.Add("settings.skip_restart", Core.SkipRestart ? "1" : "0", "改完不重启 v2rayN", false);
             c.Add("settings.watch_enabled", Core.WatchEnabled ? "1" : "0", "持续巡查", false);
             c.Add("settings.watch_interval", Core.WatchIntervalIndex.ToString(), "巡查间隔索引", false);
             c.Add("settings.auto_heal", Core.AutoHealEnabled ? "1" : "0", "自动修复", false);
@@ -147,15 +147,15 @@ namespace V2rayNSwitch
             }
 
             c.Add("status.ok", "1", "状态读取成功", false);
-            c.Add("clash.exe", s.ClashExe, "Clash 程序路径", false);
-            c.Add("clash.config_dir", s.ConfigDir, "Clash 配置目录", false);
+            c.Add("clash.exe", s.ClashExe, "v2rayN 程序路径", false);
+            c.Add("clash.config_dir", s.ConfigDir, "v2rayN 配置目录", false);
             c.Add("tun.config_enabled", s.TunConfigEnabled ? "1" : "0", "TUN 配置开启", true);
             c.Add("tun.adapter_exists", s.TunAdapterExists ? "1" : "0", "TUN 网卡存在", true);
             c.Add("tun.name", s.TunName, "TUN 网卡名", false);
             c.Add("tun.state", s.TunState, "TUN 状态", false);
             c.Add("tun.stack", s.Stack, "TUN 栈", true);
             c.Add("tun.auto_route", s.AutoRoute, "auto-route", false);
-            c.Add("net.dns", s.Dns, "Clash DNS 配置", true);
+            c.Add("net.dns", s.Dns, "v2rayN DNS 配置", true);
             c.Add("net.proxy_enabled", s.ProxyEnabled ? "1" : "0", "系统代理开启", true);
             c.Add("net.proxy_server", s.ProxyServer, "系统代理地址", false);
             c.Add("sys.timezone", s.Timezone, "系统时区", true);
@@ -187,7 +187,7 @@ namespace V2rayNSwitch
         {
             var sb = new StringBuilder();
             sb.AppendLine("# V2rayNSwitch 环境快照 —— 用于改动前后比对");
-            sb.AppendLine("# 由 `clashswitch --snapshot save` 生成，可以安全地贴出来（IP 已打码）");
+            sb.AppendLine("# 由 `V2rayNSwitch --snapshot save` 生成，可以安全地贴出来（IP 已打码）");
             sb.AppendLine("format=" + FormatVersion);
             sb.AppendLine("exe_version=" + c.ExeVersion);
             sb.AppendLine("captured_at=" + c.CapturedAt);

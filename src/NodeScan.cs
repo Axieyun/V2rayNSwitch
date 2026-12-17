@@ -260,12 +260,12 @@ namespace V2rayNSwitch
                 if (ver == null)
                 {
                     r.Error = ep == null
-                        ? "Clash 控制接口没开启"
-                        : "连不上 Clash 控制接口 " + ep.Base;
+                        ? "v2rayN 控制接口没开启"
+                        : "连不上 v2rayN 控制接口 " + ep.Base;
                     r.NeedEnable = true;
                     return r;
                 }
-                log("Clash 控制接口就绪（内核 " + ver + "，端点 " + ep.Base + "）");
+                log("v2rayN 控制接口就绪（内核 " + ver + "，端点 " + ep.Base + "）");
 
                 // ---- 2. 找要操作的组 ----
                 var proxies = ClashApi.Proxies(ep, 6000);
@@ -1073,16 +1073,14 @@ namespace V2rayNSwitch
                 if (r.NeedEnable)
                 {
                     sb.AppendLine();
-                    sb.AppendLine("  这个功能要读 Clash 的本地控制接口，但它现在是关着的。开的办法：");
+                    sb.AppendLine("  这个功能要读 v2rayN 的本地控制接口，但它连不上。");
                     sb.AppendLine();
-                    sb.AppendLine("    Clash Plus → 设置 → 找到「外部控制器 / External Controller」→ 打开");
-                    sb.AppendLine("    （如果它问端口，保持默认即可，本程序会自动读 config.yaml 里的值）");
-                    sb.AppendLine("    然后重启一次 Clash");
+                    sb.AppendLine("  v2rayN 的控制接口**一直是开着的**（它生成 config.json 时");
+                    sb.AppendLine("  写进 api-listen），所以连不上通常是：");
+                    sb.AppendLine("    · v2rayN 没在运行");
+                    sb.AppendLine("    · 内核启动失败（看 v2rayN 界面上的日志）");
                     sb.AppendLine();
-                    sb.AppendLine("  为什么要你自己去开：config.yaml 和 shared_preferences.json 都是");
-                    sb.AppendLine("  Clash Plus 管的，外部程序改了会被它覆盖回来（实测过：");
-                    sb.AppendLine("  改 JSON 会让它启动时报「Local data is damaged」直接打不开，");
-                    sb.AppendLine("  改 config.yaml 它下次启动就覆盖回空值）。");
+                    sb.AppendLine("  想让本程序指定端口：设环境变量 V2RAYNSWITCH_API=host:port");
                 }
                 return sb.ToString();
             }

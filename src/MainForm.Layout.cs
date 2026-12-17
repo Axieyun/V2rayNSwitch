@@ -266,7 +266,7 @@ namespace V2rayNSwitch
             int valueX = Metrics.Padding + 108;
             int valueW = sec.Width - valueX - Metrics.Padding - 92;
 
-            _vExe = Row(sec, "Clash 程序", labelX, valueX, ref y, valueW);
+            _vExe = Row(sec, "v2rayN 程序", labelX, valueX, ref y, valueW);
             _vDir = Row(sec, "配置目录", labelX, valueX, ref y, valueW);
 
             // TUN 行用徽章
@@ -372,7 +372,7 @@ namespace V2rayNSwitch
             _chkTz = UI.Check("不改系统时区", Metrics.Padding, optY, 130);
             _chkLang = UI.Check("不改浏览器语言", Metrics.Padding + 136, optY, 150);
             _chkHttpOnly = UI.Check("界面保持中文（只改 HTTP 头）", Metrics.Padding + 292, optY, 250);
-            _chkNoRestart = UI.Check("不重启 Clash", Metrics.Padding + 548, optY, 130);
+            _chkNoRestart = UI.Check("不重启 v2rayN", Metrics.Padding + 548, optY, 130);
             // 默认勾选（见 Core.SkipRestart 的注释：重启会掐断用户正在用的连接）。
             // 用户取消勾选后会被记住，下次按他的选择来。
             _chkNoRestart.Checked = Core.SkipRestart;
@@ -570,7 +570,7 @@ namespace V2rayNSwitch
             //
             // 现在按面板实际宽度算，并把这行也交给 RelayoutLogInner 之外的地方管：
             // 面板宽变化时宽度重算，保证不越界。
-            _lblV6Hint = Hint("只关物理网卡，Clash 的 TUN 不动",
+            _lblV6Hint = Hint("只关物理网卡，v2rayN 的 TUN 不动",
                 Metrics.Padding + 542, v6Y + 4, 200);
             sec.Controls.Add(_lblV6Hint);
 
