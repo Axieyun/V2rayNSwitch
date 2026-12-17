@@ -143,6 +143,15 @@ namespace V2rayNSwitch
                 }
             }
 
+            /// <summary>
+            /// 地理源之间有分歧（ip-api 说 CN、ipwho/ipinfo 说 PH）。
+            /// 从 Local.GeoVotes 读 —— 结论已经按多数派取过了。
+            /// </summary>
+            public bool GeoVoteConflict
+            {
+                get { return Local != null && Local.GeoVoteConflict; }
+            }
+
             public IpRisk.Profile Local;
             public Scamalytics.Profile Sa;
             public Scamalytics.Cross Cross;
@@ -205,6 +214,8 @@ namespace V2rayNSwitch
                     else parts.Add("未知");
                 }
                 if (SameSubnetProxy) parts.Add("同段有代理池");
+                // 地理源分歧（ip-api 说 CN、ipwho/ipinfo 说 PH）—— 已按多数派取过
+                if (GeoVoteConflict) parts.Add("⚠地理源分歧");
                 // GeoIP 冲突：地理库说这个地方，Cloudflare 说另一个地方 ——
                 // ChatGPT / Claude 看 Cloudflare。带中文名（如「⚠CF判美国」）。
                 if (GeoConflict)

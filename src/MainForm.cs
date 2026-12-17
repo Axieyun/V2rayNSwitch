@@ -1417,6 +1417,9 @@ namespace V2rayNSwitch
                 Log("  IP        " + Core.MaskIp(prof.Ip), Skin.Cur.TextPrimary);
                 if (!string.IsNullOrEmpty(prof.Country))
                     Log("  位置      " + prof.Country + " " + prof.Region + " " + prof.City, Skin.Cur.TextSecondary);
+                // 地理源分歧（ip-api 说 CN、ipwho/ipinfo 说 PH）—— 已经取多数派
+                if (prof.GeoVoteConflict)
+                    Log("  ⚠ 地理源分歧  " + prof.GeoVoteConflictText(), Skin.Cur.Warning);
                 // GeoIP 冲突 —— Cloudflare 和地理库说法不同（ChatGPT/Claude 看 CF）
                 if (prof.GeoConflict)
                     Log("  ⚠ 地区冲突  " + prof.GeoConflictText(), Skin.Cur.Warning);

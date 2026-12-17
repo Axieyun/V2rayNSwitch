@@ -65,6 +65,64 @@ namespace V2rayNSwitch
             /// </summary>
             public string CfCountry = "";
 
+            /// <summary>
+            /// 各个地理源的答案，形如 "ip-api.com=CN"。
+            ///
+            /// ## 为什么要记这个
+            ///
+            /// 原来 `QueryUncached` 是「第一个成功的源就用它」（ip-api 优先），
+            /// 于是 ip-api 一家的判断就是最终结论。实测踩过：
+            ///
+            ///   某个菲律宾节点（211.102.x.x）
+            ///     ip-api  → CN（按段注册地：河北廊坊）
+            ///     ipwho   → PH（按实际使用地）
+            ///     ipinfo  → PH
+            ///     Cloudflare → PH
+            ///
+            /// 一家说 CN、三家说 PH —— ip-api 把结论带偏，还会和 Cloudflare
+            /// 报「地区冲突」（假的冲突 —— 其实是 ip-api 自己不准）。
+            ///
+            /// 现在：**全部源都查**，取多数派作为 CountryCode，
+            /// 并把分歧记下来（地理库之间不一致也要提示）。
+            /// </summary>
+            public List<string> GeoVotes = new List<string>();
+
+            /// <summary>地理源之间有没有分歧（≥2 个不同的国家码）</summary>
+            public bool GeoVoteConflict
+            {
+                get
+                {
+                    if (GeoVotes == null || GeoVotes.Count < 2) return false;
+                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var v in GeoVotes)
+                    {
+                        int i = v.LastIndexOf('=');
+                        if (i >= 0 && i + 1 < v.Length) seen.Add(v.Substring(i + 1));
+                    }
+                    return seen.Count > 1;
+                }
+            }
+
+            /// <summary>
+            /// 地理源分歧说明；没有分歧返回空串。
+            /// 例：「地理源分歧：ip-api.com=中国 (CN)，ipwho.is=菲律宾 (PH)，ipinfo.io=菲律宾 (PH)」
+            /// </summary>
+            public string GeoVoteConflictText()
+            {
+                if (!GeoVoteConflict) return "";
+                var parts = new List<string>();
+                foreach (var v in GeoVotes)
+                {
+                    int i = v.LastIndexOf('=');
+                    if (i < 0) { parts.Add(v); continue; }
+                    var src = v.Substring(0, i);
+                    var cc = v.Substring(i + 1);
+                    parts.Add(src + "=" + (string.IsNullOrEmpty(cc) ? "?" :
+                        ClaudeExit.CountryName(cc) + " (" + cc.ToUpperInvariant() + ")"));
+                }
+                return string.Join("，", parts.ToArray());
+            }
+
             /// <summary>Cloudflare 判定和本类的 CountryCode 不一致</summary>
             public bool GeoConflict
             {
@@ -104,6 +162,8 @@ namespace V2rayNSwitch
                 var copy = (Profile)MemberwiseClone();
                 copy.LocalEvidence = LocalEvidence == null
                     ? new List<string>() : new List<string>(LocalEvidence);
+                copy.GeoVotes = GeoVotes == null
+                    ? new List<string>() : new List<string>(GeoVotes);
                 return copy;
             }
 
@@ -293,33 +353,107 @@ namespace V2rayNSwitch
             if (!skip.Contains("ip-api")) providers.Add(FromIpApi);
             if (!skip.Contains("ipwho")) providers.Add(FromIpWhoIs);
             if (!skip.Contains("ipinfo")) providers.Add(FromIpInfo);
-            foreach (var fn in providers)
-            {
-                try
-                {
-                    var r = fn(ip);
-                    if (r == null) continue;
-                    if (string.IsNullOrEmpty(r.CountryCode) && string.IsNullOrEmpty(r.Asn)) continue;
 
-                    p.Country = r.Country;
-                    p.CountryCode = r.CountryCode;
-                    p.Region = r.Region;
-                    p.City = r.City;
-                    p.Timezone = r.Timezone;
-                    p.Asn = r.Asn;
-                    p.AsOrg = r.AsOrg;
-                    p.Isp = r.Isp;
-                    p.Rdns = r.Rdns;
-                    p.IsDatacenter = r.IsDatacenter;
-                    p.IsResidential = r.IsResidential;
-                    p.IsVpn = r.IsVpn;
-                    p.IsProxy = r.IsProxy;
-                    p.IsMobile = r.IsMobile;
-                    p.Source = r.Source;
-                    break;
-                }
-                catch { }
+            // ---- 2. 远程源：**全部查**，然后多数派 ----
+            //
+            // 原来是「第一个成功的源就用它」（ip-api 优先）—— 一家的判断就成结论。
+            // 实测踩过：某个菲律宾节点（211.102.x.x）
+            //   ip-api → CN（按段注册地 河北廊坊）、ipwho → PH、ipinfo → PH
+            //   一家说 CN 三家说 PH → 结论被 ip-api 带偏，还跟 Cloudflare
+            //   报了个「地区冲突」—— 那是假冲突（是 ip-api 自己不准）。
+            //
+            // 现在：并发查所有源，记录每个源的答案（GeoVotes），
+            // 取**多数派**的国家码/国家。平票时按 provider 顺序（ip-api 优先，它字段最全）。
+            var results = new Profile[providers.Count];
+            var tasks = new List<System.Threading.Tasks.Task>();
+            for (int i = 0; i < providers.Count; i++)
+            {
+                int idx = i;
+                var fn = providers[i];
+                tasks.Add(System.Threading.Tasks.Task.Run(() =>
+                {
+                    try { results[idx] = fn(ip); }
+                    catch { results[idx] = null; }
+                }));
             }
+            try { System.Threading.Tasks.Task.WaitAll(tasks.ToArray(), 9000); } catch { }
+
+            // 有效源：有国家码或 ASN
+            var valid = new List<Profile>();
+            foreach (var r in results)
+            {
+                if (r == null) continue;
+                if (string.IsNullOrEmpty(r.CountryCode) && string.IsNullOrEmpty(r.Asn)) continue;
+                valid.Add(r);
+            }
+
+            // 记票（"source=CC"，CC 空也记，显示时能看到某源没答）
+            foreach (var r in valid)
+            {
+                if (!string.IsNullOrEmpty(r.Source))
+                    p.GeoVotes.Add(r.Source + "=" + (r.CountryCode ?? ""));
+            }
+
+            // ---- 多数派 ----
+            // 按国家码分组，取票数最多的；平票取先出现的（provider 顺序）。
+            Profile winner = null;
+            if (valid.Count > 0)
+            {
+                var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in valid)
+                {
+                    var cc = r.CountryCode ?? "";
+                    if (cc.Length == 0) continue;
+                    int c;
+                    counts.TryGetValue(cc, out c);
+                    counts[cc] = c + 1;
+                }
+
+                string bestCc = null;
+                int bestCount = 0;
+                foreach (var r in valid)
+                {
+                    var cc = r.CountryCode ?? "";
+                    if (cc.Length == 0) continue;
+                    int c = counts[cc];
+                    if (c > bestCount) { bestCount = c; bestCc = cc; }
+                }
+
+                if (bestCc != null)
+                {
+                    // 取这个国家码的第一个源（它的其它字段最可信：city / timezone 对得上）
+                    foreach (var r in valid)
+                        if (string.Equals(r.CountryCode ?? "", bestCc, StringComparison.OrdinalIgnoreCase))
+                        { winner = r; break; }
+                }
+                if (winner == null) winner = valid[0];   // 都没国家码 → 用第一个有效源
+            }
+
+            if (winner != null)
+            {
+                p.Country = winner.Country;
+                p.CountryCode = winner.CountryCode;
+                p.Region = winner.Region;
+                p.City = winner.City;
+                p.Timezone = winner.Timezone;
+                p.Asn = winner.Asn;
+                p.AsOrg = winner.AsOrg;
+                p.Isp = winner.Isp;
+                p.Rdns = winner.Rdns;
+                p.IsDatacenter = winner.IsDatacenter;
+                p.IsResidential = winner.IsResidential;
+                p.IsVpn = winner.IsVpn;
+                p.IsProxy = winner.IsProxy;
+                p.IsMobile = winner.IsMobile;
+                p.Source = winner.Source;
+            }
+
+            // 地理源之间不一致 → 记到 LocalEvidence（显示时也能看到）
+            // 但 Format 里会单独打一行「⚠ 地理源分歧」——别在「本地佐证」里
+            // 再重复一遍（同一句话出现两次，看着像 bug）。
+            // 所以只在这里记一个短标记。
+            if (p.GeoVoteConflict)
+                p.LocalEvidence.Add("地理源有分歧（已取多数派）");
 
             // ---- 3. 本地增强：rDNS ----
             if (string.IsNullOrEmpty(p.Rdns))
@@ -605,7 +739,10 @@ namespace V2rayNSwitch
             sb.AppendLine("  IP        " + p.Ip);
             if (!string.IsNullOrEmpty(p.Country))
                 sb.AppendLine("  位置      " + p.Country + " " + p.Region + " " + p.City);
-            // GeoIP 冲突：两个库对这个 IP 的归属国说法不同 ——
+            // 地理源分歧（ip-api 说 CN，ipwho/ipinfo 说 PH）—— 取的是多数派。
+            if (p.GeoVoteConflict)
+                sb.AppendLine("  ⚠ 地理源分歧  " + p.GeoVoteConflictText());
+            // GeoIP 冲突：Cloudflare 和地理库对这个 IP 的归属国说法不同 ——
             // ChatGPT / Claude 用的是 Cloudflare 那一份。
             if (p.GeoConflict)
                 sb.AppendLine("  ⚠ 地区冲突  " + p.GeoConflictText());
