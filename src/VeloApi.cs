@@ -295,6 +295,47 @@ namespace V2rayNSwitch
         }
 
         // ---------------------------------------------------------------
+        // 测速
+        // ---------------------------------------------------------------
+
+        /// <summary>
+        /// 让内核现场测一个组里所有节点的延迟。
+        ///
+        /// **实测（2026-12-17）velocore 支持 mihomo 那套端点**：
+        ///   GET /group/{组}/delay?timeout=5000&amp;url=http://cp.cloudflare.com/generate_204
+        ///   → 200  {"菲律宾89原生优化":278,"台湾58优化":64,...}
+        ///
+        /// 为什么需要它：`/proxies` 里的 history 是 v2rayN 自己测完才有的。
+        /// 刚启动时 151 个节点的 history 全空 —— 这时候靠 history 就
+        /// 「可用 0 / 147」，整体检的按延迟排序直接失效。
+        ///
+        /// 参数 timeout 是**每个节点**的超时（毫秒）。
+        /// 这里用 5000 —— 实测全组 147 个节点约几秒（内核并发）。
+        /// </summary>
+        public static Dictionary<string, int> GroupDelay(string group, int timeoutMs)
+        {
+            var res = new Dictionary<string, int>();
+            try
+            {
+                // url 要 URL 编码（浏览器里能直接写，但 curl 参数里 % 会被解析）
+                var url = Base + "/group/" + Uri.EscapeDataString(group)
+                        + "/delay?timeout=" + Math.Max(1000, timeoutMs)
+                        + "&url=" + Uri.EscapeDataString("http://cp.cloudflare.com/generate_204");
+                var s = Http("GET", url, null);
+                if (string.IsNullOrEmpty(s)) return res;
+                var d = Ser.Deserialize<Dictionary<string, object>>(s);
+                if (d == null) return res;
+                foreach (var kv in d)
+                {
+                    int v;
+                    if (int.TryParse("" + kv.Value, out v) && v > 0) res[kv.Key] = v;
+                }
+            }
+            catch (Exception ex) { LastError = ex.Message; }
+            return res;
+        }
+
+        // ---------------------------------------------------------------
         // 模式
         // ---------------------------------------------------------------
 

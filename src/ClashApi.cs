@@ -197,21 +197,46 @@ namespace V2rayNSwitch
         /// <summary>
         /// 测组内全部成员的延迟。
         ///
-        /// 旧实现走 `/group/{组}/delay`（mihomo 现场并发测）。
-        /// velocore 这边**不需要另发请求** —— v2rayN 自己就在测，
-        /// 结果就在 `/proxies` 每项的 `history` 里。
+        /// x 两个来源：
+        ///   1. `/proxies` 每项的 `history` —— v2rayN 自己测过的（**免费**，但要它测过才有）
+        ///   2. `/proxies/{name}/delay` 和 `/group/{组}/delay` —— 现场让内核测
+        ///      （实测 velocore 支持 mihomo 那套端点，返回 {"delay":207}）
         ///
-        /// 如果 history 空（刚启动还没测），返回空字典 ——
-        /// 调用方（NodeScan）会按「没测到延迟」处理，这是合理的。
+        /// **history 为空时一定要走 2**。
+        ///
+        /// 实测（2026-12-17）：v2rayN 刚启动、还没在界面上点过测速时，
+        /// `/proxies` 里 151 个节点的 history **全是空** ——
+        /// 这时只靠 history 会得到「可用 0 / 147 条」，
+        /// 整轮体检的「按延迟排序」就失效了（全都排最后）。
+        ///
+        /// 所以：先用 history（不花钱），空的话现场测。
+        /// 现场测一次整个组只需几秒（内核并发）。
         /// </summary>
         public static Dictionary<string, int> GroupDelay(Endpoint ep, string group, int timeoutMs)
         {
             var res = new Dictionary<string, int>();
             var nodes = VeloApi.GetProxies();
-            if (nodes == null) return res;
-            foreach (var kv in nodes)
+            if (nodes != null)
             {
-                if (kv.Value.Delay > 0) res[kv.Key] = kv.Value.Delay;
+                foreach (var kv in nodes)
+                {
+                    if (kv.Value.Delay > 0) res[kv.Key] = kv.Value.Delay;
+                }
+            }
+
+            // ---- 兜底：history 全空 → 让内核现场测整个组 ----
+            if (res.Count == 0 && !string.IsNullOrEmpty(group))
+            {
+                try
+                {
+                    var probe = VeloApi.GroupDelay(group, Math.Max(2000, timeoutMs));
+                    if (probe != null)
+                    {
+                        foreach (var kv in probe)
+                            if (kv.Value > 0) res[kv.Key] = kv.Value;
+                    }
+                }
+                catch { }
             }
             return res;
         }
