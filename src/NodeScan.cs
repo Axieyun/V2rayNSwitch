@@ -90,8 +90,12 @@ namespace V2rayNSwitch
         /// 设 0 = 不限制，测全部。
         /// 144 条 × 约 3.5 秒 ≈ 8-9 分钟（比原来 24 条的 88 秒长）。
         /// 所以：**进度会实时打到日志里**，用户可以随时点「取消」。
+        ///
+        /// 注意：**不能用 const** —— 编译器会把 `MaxNodes > 0` 常量折叠成 false，
+        /// 报 CS0429「检测到无法访问的表达式代码」，而且整个分支被优化掉。
+        /// static readonly 保留运行时判断（实测证据：改成 static readonly 后警告消失）。
         /// </summary>
-        public const int MaxNodes = 0;
+        public static readonly int MaxNodes = 0;
 
         /// <summary>
         /// 整轮预算，超了就带着已有结果收工。

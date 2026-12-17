@@ -89,7 +89,8 @@ namespace V2rayNSwitch
             // v2rayN 结构完全不同：绿色软件，目录不定，配置在 <dir>\guiConfigs\
             // 与 <dir>\binConfigs\ 下。V2Config.Locate() 负责找。
             string verr;
-            if (!V2Config.Locate(out verr))
+            var located = V2Config.Locate(out verr);
+            if (!located)
             {
                 if (log != null) log("[!] " + verr);
             }
@@ -101,7 +102,6 @@ namespace V2rayNSwitch
 
             // velocore 控制接口（Clash 时代叫 external-controller）。
             // 端口从 binConfigs\config.json 的 api-listen 读。
-            if (V2Config.Locate(out verr) == false) { /* 上面已经报过 */ }
             VeloApi.Discover(V2Config.BinConfigPath);
 
             if (log != null)
@@ -2846,7 +2846,17 @@ namespace V2rayNSwitch
                 }
 
                 // 运行时的模式（比配置文件准 —— 用户可能在 GUI 里刚切过）
-                var rc = VeloApi.GetConfigs();
+                // 这两个接口互相独立。并发读取，避免状态刷新耗时变成两次
+                // curl 启动与网络往返的总和（控制接口慢时尤其明显）。
+                var configTask = Task.Run(() => VeloApi.GetConfigs());
+                var groupTask = Task.Run(() => VeloApi.GetGroup("proxy"));
+                try { Task.WaitAll(new Task[] { configTask, groupTask }); } catch { }
+
+                VeloApi.RuntimeConfig rc = null;
+                VeloApi.ProxyGroup grp = null;
+                try { if (configTask.IsCompleted && !configTask.IsFaulted) rc = configTask.Result; } catch { }
+                try { if (groupTask.IsCompleted && !groupTask.IsFaulted) grp = groupTask.Result; } catch { }
+
                 if (rc != null)
                 {
                     if (!string.IsNullOrEmpty(rc.Mode)) s.ModeSummary = rc.Mode;
@@ -2855,16 +2865,11 @@ namespace V2rayNSwitch
                 }
 
                 // 节点信息（v2rayN 比 Clash 多这个 —— 显示当前节点很有用）
-                try
+                if (grp != null)
                 {
-                    var grp = VeloApi.GetGroup("proxy");
-                    if (grp != null)
-                    {
-                        s.CurrentNode = grp.Now ?? "";
-                        s.NodeCount = grp.All == null ? 0 : grp.All.Count;
-                    }
+                    s.CurrentNode = grp.Now ?? "";
+                    s.NodeCount = grp.All == null ? 0 : grp.All.Count;
                 }
-                catch { }
             }
             catch (Exception ex) { s.Dns = "(读取失败: " + Truncate(ex.Message, 40) + ")"; }
 

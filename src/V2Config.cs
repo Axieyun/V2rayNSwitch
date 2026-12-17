@@ -42,6 +42,8 @@ namespace V2rayNSwitch
 
         static readonly JavaScriptSerializer Ser =
             new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+        static readonly object GuiWriteLock = new object();
+        static readonly object SerializerLock = new object();
 
         // ---------------------------------------------------------------
         // 定位
@@ -69,9 +71,14 @@ namespace V2rayNSwitch
             {
                 foreach (var p in System.Diagnostics.Process.GetProcessesByName("v2rayN"))
                 {
-                    var exe = p.MainModule.FileName;
-                    var dir = Path.GetDirectoryName(exe);
-                    if (IsAppDir(dir)) return dir;
+                    try
+                    {
+                        var exe = p.MainModule.FileName;
+                        var dir = Path.GetDirectoryName(exe);
+                        if (IsAppDir(dir)) return dir;
+                    }
+                    catch { /* 权限不足或进程刚退出时，继续检查其他实例 */ }
+                    finally { p.Dispose(); }
                 }
             }
             catch { /* 权限不足就拿不到 MainModule，正常 */ }
@@ -220,25 +227,58 @@ namespace V2rayNSwitch
         public static bool WriteGui(Action<Dictionary<string, object>> mutate, out string error)
         {
             error = "";
-            string e; var g = ReadGui(out e);
-            if (g == null) { error = e; return false; }
-
-            mutate(g.Raw);
-
-            try
+            lock (GuiWriteLock)
             {
-                // 备份一次（只保留最近一份，不铺满磁盘）
-                var bak = GuiConfigPath + ".bak-v2rayNSwitch";
-                try { File.Copy(GuiConfigPath, bak, true); } catch { }
+                string e; var g = ReadGui(out e);
+                if (g == null) { error = e; return false; }
 
-                var json = Ser.Serialize(g.Raw);
-                File.WriteAllText(GuiConfigPath, json, new UTF8Encoding(false));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                error = "写 guiNConfig.json 失败: " + ex.Message;
-                return false;
+                string tmp = null;
+                try
+                {
+                    if (mutate == null)
+                    {
+                        error = "写 guiNConfig.json 失败: 修改操作为空";
+                        return false;
+                    }
+
+                    mutate(g.Raw);
+
+                    string json;
+                    Dictionary<string, object> check;
+                    lock (SerializerLock)
+                    {
+                        json = Ser.Serialize(g.Raw);
+                        check = Ser.Deserialize<Dictionary<string, object>>(json);
+                    }
+                    if (check == null)
+                    {
+                        error = "写 guiNConfig.json 失败: 序列化结果校验失败";
+                        return false;
+                    }
+
+                    // 先在同一目录写完整临时文件，再备份原件并原子替换。
+                    // 这样磁盘写入中断时，v2rayN 仍能读到完整的旧文件。
+                    tmp = GuiConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
+                    File.WriteAllText(tmp, json, new UTF8Encoding(false));
+
+                    var bak = GuiConfigPath + ".bak-v2rayNSwitch";
+                    File.Copy(GuiConfigPath, bak, true);
+                    File.Replace(tmp, GuiConfigPath, null);
+                    tmp = null;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = "写 guiNConfig.json 失败: " + ex.Message;
+                    return false;
+                }
+                finally
+                {
+                    if (tmp != null)
+                    {
+                        try { File.Delete(tmp); } catch { }
+                    }
+                }
             }
         }
 
@@ -387,7 +427,10 @@ namespace V2rayNSwitch
 
         static T Deserialize<T>(string json) where T : class
         {
-            try { return Ser.Deserialize<T>(json); }
+            try
+            {
+                lock (SerializerLock) return Ser.Deserialize<T>(json);
+            }
             catch { return null; }
         }
     }

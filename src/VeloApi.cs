@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace V2rayNSwitch
@@ -399,80 +400,169 @@ namespace V2rayNSwitch
         /// </summary>
         static string Http(string method, string url, string body)
         {
-            var tmp = Path.Combine(Path.GetTempPath(), "v2ns-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-            try
-            {
-                var psi = new ProcessStartInfo();
-                psi.FileName = "curl.exe";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-
-                var args = "-s -m 12 --noproxy \"*\" -X " + method;
-                if (!string.IsNullOrEmpty(Secret))
-                    args += " -H \"Authorization: Bearer " + Secret + "\"";
-                if (body != null)
-                {
-                    var bf = tmp + ".json";
-                    File.WriteAllText(bf, body, new UTF8Encoding(false));
-                    args += " -H \"Content-Type: application/json\" --data-binary \"@" + bf + "\"";
-                }
-                args += " \"" + url + "\"";
-                psi.Arguments = args;
-
-                using (var p = Process.Start(psi))
-                {
-                    var outText = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(15000);
-                    return outText;
-                }
-            }
-            catch (Exception ex) { LastError = ex.Message; return null; }
-            finally
-            {
-                try { File.Delete(tmp + ".json"); } catch { }
-            }
+            int exitCode;
+            var output = RunCurl(method, url, body, false, out exitCode);
+            return exitCode == 0 ? output : null;
         }
 
         static int HttpCode(string method, string url, string body)
         {
-            var tmp = Path.Combine(Path.GetTempPath(), "v2ns-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            int exitCode;
+            var response = RunCurl(method, url, body, true, out exitCode);
+            int code;
+            if (exitCode != 0 || !int.TryParse((response ?? "").Trim(), out code)) return 0;
+            return code;
+        }
+
+        /// <summary>
+        /// 统一运行 curl：分别排空 stdout/stderr，设置进程级硬超时，并检查退出码。
+        /// 旧实现只读 stdout 后才 WaitForExit，既没有硬杀超时进程，也会丢掉 curl
+        /// 的错误信息；有请求失败时调用方只能看到空响应。
+        /// </summary>
+        static string RunCurl(string method, string url, string body, bool statusOnly,
+                              out int exitCode)
+        {
+            exitCode = -1;
+            string bodyFile = null;
+            Process process = null;
             try
             {
-                var psi = new ProcessStartInfo();
-                psi.FileName = "curl.exe";
+                var curl = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+                if (!File.Exists(curl))
+                    throw new FileNotFoundException("找不到系统 curl.exe", curl);
+
+                var args = new List<string>();
+                args.Add("--silent");
+                args.Add("--show-error");
+                args.Add("--max-time"); args.Add("12");
+                args.Add("--connect-timeout"); args.Add("5");
+                args.Add("--noproxy"); args.Add("*");
+                args.Add("--request"); args.Add(method);
+
+                if (!string.IsNullOrEmpty(Secret))
+                {
+                    args.Add("--header");
+                    args.Add("Authorization: Bearer " + Secret);
+                }
+                if (body != null)
+                {
+                    bodyFile = Path.Combine(Path.GetTempPath(),
+                        "v2ns-" + Guid.NewGuid().ToString("N") + ".json");
+                    File.WriteAllText(bodyFile, body, new UTF8Encoding(false));
+                    args.Add("--header"); args.Add("Content-Type: application/json");
+                    args.Add("--data-binary"); args.Add("@" + bodyFile);
+                }
+                if (statusOnly)
+                {
+                    args.Add("--output"); args.Add("NUL");
+                    args.Add("--write-out"); args.Add("%{http_code}");
+                }
+                args.Add(url);
+
+                var quoted = new StringBuilder();
+                for (int i = 0; i < args.Count; i++)
+                {
+                    if (i > 0) quoted.Append(' ');
+                    quoted.Append(QuoteArgument(args[i]));
+                }
+
+                var psi = new ProcessStartInfo(curl, quoted.ToString());
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = Encoding.UTF8;
+                psi.StandardErrorEncoding = Encoding.UTF8;
 
-                var args = "-s -o NUL -w \"%{http_code}\" -m 12 --noproxy \"*\" -X " + method;
-                if (!string.IsNullOrEmpty(Secret))
-                    args += " -H \"Authorization: Bearer " + Secret + "\"";
-                if (body != null)
+                process = Process.Start(psi);
+                var stdout = new StringBuilder();
+                var stderr = new StringBuilder();
+                var readerProcess = process;
+                var outReader = new Thread(delegate()
                 {
-                    var bf = tmp + ".json";
-                    File.WriteAllText(bf, body, new UTF8Encoding(false));
-                    args += " -H \"Content-Type: application/json\" --data-binary \"@" + bf + "\"";
-                }
-                args += " \"" + url + "\"";
-                psi.Arguments = args;
+                    try { stdout.Append(readerProcess.StandardOutput.ReadToEnd()); } catch { }
+                });
+                var errReader = new Thread(delegate()
+                {
+                    try { stderr.Append(readerProcess.StandardError.ReadToEnd()); } catch { }
+                });
+                outReader.IsBackground = true;
+                errReader.IsBackground = true;
+                outReader.Start();
+                errReader.Start();
 
-                using (var p = Process.Start(psi))
+                var exited = process.WaitForExit(15000);
+                if (!exited)
                 {
-                    var t = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(15000);
-                    int c;
-                    if (int.TryParse(t.Trim(), out c)) return c;
-                    return 0;
+                    try { process.Kill(); process.WaitForExit(1000); } catch { }
+                    LastError = "curl 请求超过 15 秒，已终止";
                 }
+
+                try { outReader.Join(500); } catch { }
+                try { errReader.Join(500); } catch { }
+
+                if (!exited) return stdout.ToString();
+
+                exitCode = process.ExitCode;
+                if (exitCode == 0)
+                    LastError = "";
+                else
+                {
+                    var detail = stderr.ToString().Trim();
+                    LastError = string.IsNullOrEmpty(detail)
+                        ? "curl 退出码 " + exitCode : detail;
+                }
+                return stdout.ToString();
             }
-            catch (Exception ex) { LastError = ex.Message; return 0; }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                return null;
+            }
             finally
             {
-                try { File.Delete(tmp + ".json"); } catch { }
+                if (process != null)
+                {
+                    try { if (!process.HasExited) process.Kill(); } catch { }
+                    try { process.Dispose(); } catch { }
+                }
+                if (bodyFile != null)
+                {
+                    try { File.Delete(bodyFile); } catch { }
+                }
             }
+        }
+
+        /// <summary>为 ProcessStartInfo.Arguments 安全地引用单个参数。</summary>
+        static string QuoteArgument(string value)
+        {
+            var text = value ?? "";
+            var result = new StringBuilder();
+            result.Append('"');
+            int slashes = 0;
+            foreach (var ch in text)
+            {
+                if (ch == '\\')
+                {
+                    slashes++;
+                    continue;
+                }
+                if (ch == '"')
+                {
+                    result.Append('\\', slashes * 2 + 1);
+                    result.Append('"');
+                }
+                else
+                {
+                    result.Append('\\', slashes);
+                    result.Append(ch);
+                }
+                slashes = 0;
+            }
+            result.Append('\\', slashes * 2);
+            result.Append('"');
+            return result.ToString();
         }
 
         /// <summary>JSON 字符串字面量（转义引号和反斜杠）</summary>

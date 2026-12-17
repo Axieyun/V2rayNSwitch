@@ -65,6 +65,15 @@ namespace V2rayNSwitch
             /// <summary>哪些判定来自本地规则（不吃 API 脸色）</summary>
             public List<string> LocalEvidence = new List<string>();
 
+            /// <summary>缓存返回副本，避免调用方改动缓存对象或共享证据列表</summary>
+            public Profile Shadow()
+            {
+                var copy = (Profile)MemberwiseClone();
+                copy.LocalEvidence = LocalEvidence == null
+                    ? new List<string>() : new List<string>(LocalEvidence);
+                return copy;
+            }
+
             public string Summary()
             {
                 var parts = new List<string>();
@@ -141,11 +150,94 @@ namespace V2rayNSwitch
             "static.telecom", "dhcp."
         };
 
+        const int CacheMinutes = 10;
+        const int MaxCacheEntries = 512;
+
+        sealed class CacheEntry
+        {
+            public Profile Value;
+            public DateTime AtUtc;
+        }
+
+        static readonly Dictionary<string, CacheEntry> _cache =
+            new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+        static readonly object _cacheLock = new object();
+
         // =================================================================
 
         public static Profile Query(string ip)
         {
             if (string.IsNullOrEmpty(ip)) return null;
+
+            // 调试环境变量用于检查各数据源的降级路径；跳过缓存，确保每次都按
+            // 当前环境变量重新执行 provider 选择。
+            var skip = Environment.GetEnvironmentVariable("CLASHSWITCH_SKIP_API");
+            if (string.IsNullOrEmpty(skip))
+            {
+                CacheEntry entry;
+                lock (_cacheLock)
+                {
+                    if (_cache.TryGetValue(ip, out entry) &&
+                        (DateTime.UtcNow - entry.AtUtc).TotalMinutes < CacheMinutes)
+                    {
+                        var cached = entry.Value.Shadow();
+                        AddCachedTorResult(cached, ip);
+                        return cached;
+                    }
+                }
+            }
+
+            var result = QueryUncached(ip);
+            if (!string.IsNullOrEmpty(result.Source) && string.IsNullOrEmpty(skip))
+            {
+                lock (_cacheLock)
+                {
+                    PruneCache(DateTime.UtcNow);
+                    _cache[ip] = new CacheEntry
+                    {
+                        Value = result.Shadow(),
+                        AtUtc = DateTime.UtcNow,
+                    };
+                }
+            }
+            return result;
+        }
+
+        static void PruneCache(DateTime nowUtc)
+        {
+            var expired = new List<string>();
+            foreach (var pair in _cache)
+                if ((nowUtc - pair.Value.AtUtc).TotalMinutes >= CacheMinutes)
+                    expired.Add(pair.Key);
+            foreach (var key in expired) _cache.Remove(key);
+
+            while (_cache.Count >= MaxCacheEntries)
+            {
+                string oldestKey = null;
+                var oldestAt = DateTime.MaxValue;
+                foreach (var pair in _cache)
+                {
+                    if (pair.Value.AtUtc < oldestAt)
+                    {
+                        oldestAt = pair.Value.AtUtc;
+                        oldestKey = pair.Key;
+                    }
+                }
+                if (oldestKey == null) break;
+                _cache.Remove(oldestKey);
+            }
+        }
+
+        static void AddCachedTorResult(Profile profile, string ip)
+        {
+            if (profile == null || !TorExitList.Contains(ip) || profile.IsTor) return;
+            profile.IsTor = true;
+            if (!profile.LocalEvidence.Contains("在 Tor 出口节点列表中"))
+                profile.LocalEvidence.Add("在 Tor 出口节点列表中");
+        }
+
+        static Profile QueryUncached(string ip)
+        {
 
             var p = new Profile { Ip = ip };
 
