@@ -373,7 +373,7 @@ namespace V2rayNSwitch
             return SettingsPath();
         }
 
-        public const string Version = "1.0.8";
+        public const string Version = "1.0.9";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
