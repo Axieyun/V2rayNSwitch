@@ -73,6 +73,16 @@ namespace V2rayNSwitch
 
             await CheckForUpdatesAsync();
 
+            // ---- 上次体检报告提醒 ----
+            //
+            // 全量体检 8~14 分钟，用户不会想频繁重跑。所以：
+            //   · 有报告 → 显示「上次体检 2 小时前 · 145 条可测 · 推荐「X」」
+            //   · 超过 3 天没体检 → 加一句「★ 超过 3 天，建议重跑一次体检」
+            //   · 从没跑过 → 提示一句「还没体检过」
+            //
+            // 不弹窗（烦），只在日志区写一行 + 状态栏提示。
+            ShowLastScanHint();
+
             // ---- 启动自检（后台跑，不 await，不拖慢界面）----
             //
             // 两项加起来约 22 秒。如果这里 await，用户会看着空白窗口等。
@@ -84,6 +94,46 @@ namespace V2rayNSwitch
             {
                 RunStartupCheckAsync();   // 故意不 await
             }
+        }
+
+        /// <summary>
+        /// 启动时的「上次体检」提醒。
+        ///
+        /// 体检（147 条、8~14 分钟）是件耗时的事，用户不会想频繁重跑；
+        /// 但节点质量会随时间变（IP 被拉黑、机房整改、线路负载变化）。
+        /// 所以：显示上次什么时候测的 + 超期提醒。
+        ///
+        /// **不弹窗** —— 只在日志区写一行（弹窗每次都出来会烦）。
+        /// </summary>
+        void ShowLastScanHint()
+        {
+            try
+            {
+                var rep = NodeScanStore.Load();
+                if (rep == null || rep.Rows.Count == 0)
+                {
+                    Log("", Skin.Cur.TextMuted);
+                    Log("还没做过节点体检 —— 点「节点体检」可以测全部节点，" +
+                        "看哪条最适合登录 Claude / Gemini（约 8~14 分钟，不碰你的 v2rayN）。",
+                        Skin.Cur.TextSecondary);
+                    return;
+                }
+
+                var text = NodeScanStore.Summary(rep);
+                if (string.IsNullOrEmpty(text)) return;
+
+                Log("", Skin.Cur.TextMuted);
+                // 超期用警告色提醒，没超期用普通灰
+                Log("  " + text, rep.IsStale() ? Skin.Cur.Warning : Skin.Cur.TextMuted);
+
+                if (rep.IsStale())
+                {
+                    var days = (DateTime.Now - rep.SavedAt).TotalDays;
+                    Log("  上次体检是 " + (int)days + " 天前的 —— 节点质量会变" +
+                        "（IP 被拉黑、线路负载）。建议现在跑一轮。", Skin.Cur.Warning);
+                }
+            }
+            catch { /* 提示失败不影响启动 */ }
         }
 
         /// <summary>
@@ -1414,6 +1464,15 @@ namespace V2rayNSwitch
                 Log("", Skin.Cur.TextMuted);
                 Log("  全部实测完成，用时 " + (result.ElapsedMs / 1000.0).ToString("0.0") +
                     " 秒。你正在用的 v2rayN 没有任何改动。", Skin.Cur.TextMuted);
+
+                // ---- 存盘 ----
+                // 全量体检 8~14 分钟，不存太浪费。下次打开可以直接看「上次报告」，
+                // 也能知道「多久没体检了」。
+                string saveErr;
+                if (NodeScanStore.Save(result, out saveErr))
+                    Log("  已保存体检报告（下次可直接查看，不用重跑）", Skin.Cur.TextMuted);
+                else
+                    LogWarn("  体检报告保存失败：" + saveErr);
             }
             catch (Exception ex)
             {
@@ -1520,6 +1579,13 @@ namespace V2rayNSwitch
             Log("", Skin.Cur.TextMuted);
             Log("  提示：出口 IP 一样的两条线其实是同一个出口（机房可能共用）—— 那种情况选延迟低的就行。",
                 Skin.Cur.TextMuted);
+
+            // 跟随模式也存盘（报告同样是 8 分钟级别的成果）
+            string saveErr;
+            if (NodeScanStore.Save(result, out saveErr))
+                Log("  已保存体检报告（下次可直接查看）", Skin.Cur.TextMuted);
+            else
+                LogWarn("  体检报告保存失败：" + saveErr);
         }
 
         /// <summary>按视觉宽度补空格（中文算 2 格），否则中文表格会错位</summary>

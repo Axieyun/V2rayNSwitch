@@ -3513,7 +3513,38 @@ namespace V2rayNSwitch
                     var fp = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-scan.txt");
                     Core.SafeWrite(fp, dump);
 
+                    // 同时存一份到 LOCALAPPDATA（结构化 JSON + 文本），
+                    // 下次启动 / --node-scan-last 可以直接看，不用重跑。
+                    string saveErr;
+                    if (scan.Ok)
+                    {
+                        if (NodeScanStore.Save(scan, out saveErr))
+                            Console.WriteLine("  已保存体检报告（--node-scan-last 可查看）");
+                        else
+                            Console.WriteLine("  [!] 体检报告保存失败: " + saveErr);
+                    }
+
                     Environment.ExitCode = scan.Ok ? 0 : 1;
+                    return;
+                }
+                // ---- 看上次体检报告（不用重跑）----
+                if (a == "--node-scan-last")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+                    var rep = NodeScanStore.Load();
+                    if (rep == null)
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("  还没有保存过体检报告。跑一次 --node-scan 就有。");
+                        Console.WriteLine();
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+                    Console.WriteLine();
+                    Console.WriteLine("  " + NodeScanStore.Summary(rep));
+                    Console.WriteLine(NodeScanStore.Format(rep));
+                    Environment.ExitCode = 0;
                     return;
                 }
                 if (a == "--node-test")
@@ -3818,6 +3849,7 @@ namespace V2rayNSwitch
                     Console.WriteLine("  V2rayNSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
                     Console.WriteLine("  V2rayNSwitch.exe --settings     查看设置文件内容与 schema 版本");
+                    Console.WriteLine("  V2rayNSwitch.exe --node-scan-last  看上次体检报告（不用重跑）");
                     Console.WriteLine();
                     Console.WriteLine("  V2rayNSwitch.exe --snapshot save           存一份环境基线（改代码前用）");
                     Console.WriteLine("  V2rayNSwitch.exe --snapshot diff           和基线比，报告哪些变了");

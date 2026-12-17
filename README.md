@@ -17,6 +17,7 @@
 - WebRTC 防泄漏
 - 出口 IP / 风险画像 / 节点体检
 - 网段热度趋势（ip.net.coffee，看这个 /24 最近多热）
+- 节点体检报告保存 + 过期提醒（不用每次重跑 8~14 分钟）
 
 ---
 
@@ -75,9 +76,37 @@ PATCH /configs          {"mode":"rule"}    → 204，切模式
 .\dist\V2rayNSwitch.exe --status      # 状态速览（只读）
 .\dist\V2rayNSwitch.exe --heat        # 网段热度趋势（ip.net.coffee）
 .\dist\V2rayNSwitch.exe --ip-risk     # IP 风险画像（含网段热度）
+.\dist\V2rayNSwitch.exe --node-scan   # 节点体检（测全部，结果自动保存）
+.\dist\V2rayNSwitch.exe --node-scan-last  # 看上次体检报告（不用重跑）
 .\dist\V2rayNSwitch.exe --version
 .\dist\V2rayNSwitch.exe --help
 ```
+
+### 节点体检报告保存 + 过期提醒
+
+全量体检 147 条要 **8~14 分钟** —— 跑完就丢太浪费。每轮成功体检会自动存到：
+
+```
+%LOCALAPPDATA%\V2rayNSwitch\node-scan-latest.json    结构化（程序读）
+%LOCALAPPDATA%\V2rayNSwitch\node-scan-latest.txt     文本报告（人看）
+```
+
+启动时的日志区会显示一行摘要：
+
+```
+上次体检  2 小时前 · 145 条可测 · 推荐「香港198优化」
+```
+
+**超过 3 天**（`NodeScanStore.StaleDays`）会变成警告色 + 一句提醒：
+
+```
+上次体检  5 天前 · 145 条可测 · 推荐「香港198优化」  ★ 超过 3 天，建议重跑一次体检
+```
+
+从没体检过 → 提示一句「还没做过节点体检」。
+
+CLI：`--node-scan-last` 直接看上次报告（不管多久以前存的）。
+**取消/失败的那轮不会覆盖**上次的好结果。
 
 `--heat` 示例（带回 ASCII 曲线）：
 
@@ -169,6 +198,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
 | `WebRtcProbe.cs` | WebRTC 泄漏 |
 | `Snapshot.cs` | 环境快照 |
 | `Ipv6.cs` / `NodeScan.cs` / `Mihomo.cs` | 节点体检、IPv6 |
+| `NodeScanStore.cs` | 体检报告保存 / 读取 / 过期提醒 |
 
 **17 个文件原样复用**，只改了命名空间。
 

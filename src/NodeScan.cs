@@ -1123,7 +1123,7 @@ namespace V2rayNSwitch
             {
                 i++;
                 sb.AppendLine("  " + Pad(i.ToString(), 3) + Pad(Short(row.Node, 22), 24) +
-                              Pad(row.Ip, 17) + Pad(row.LocText(), 11) +
+                              Pad(row.Ip, 17) + Pad(Fit(row.LocText(), 11), 12) +
                               Pad(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
                               Pad(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
                               row.AttrText());
@@ -1152,6 +1152,29 @@ namespace V2rayNSwitch
             foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
             if (w >= width) return s;
             return s + new string(' ', width - w);
+        }
+
+        /// <summary>
+        /// 按**视觉宽度**截断到 width（中文算 2 格），超了补「…」。
+        ///
+        /// Pad 只补空格**不截断** —— 内容一长，后面那列就挤上来了：
+        ///   "HK Tseung Kwan O41ms"  ← 地区太长，延迟列粘住了
+        /// 需要定宽列的表格用 Fit 再 Pad。
+        /// </summary>
+        static string Fit(string s, int width)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (width <= 0) return "";
+            int w = 0, i = 0;
+            foreach (var ch in s)
+            {
+                int cw = ch > 0x2E80 ? 2 : 1;
+                if (w + cw > width - 1) break;   // 留一格给「…」
+                w += cw;
+                i++;
+            }
+            if (i >= s.Length) return s;
+            return s.Substring(0, i) + "…";
         }
     }
 }
