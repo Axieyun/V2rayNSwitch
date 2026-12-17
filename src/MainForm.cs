@@ -849,18 +849,54 @@ namespace V2rayNSwitch
         // =====================================================================
         // 诊断
         // =====================================================================
-        void RunDiagnosis(bool verbose = false)
+
+        /// <summary>
+        /// 轻量诊断 —— 心跳 / 出口刷新后调。
+        ///
+        /// **只查状态、只列告警，不发网络请求、不跑 DNS 检测**，也**不打印
+        /// 「诊断结果」那一块**（那是用户点按钮之后想看的东西）。
+        ///
+        /// ⚠ 这里踩过坑：把「按钮的完整诊断」直接挂到心跳上，
+        ///   结果每 12 秒就跑 5 轮 DNS 检测 + 查一次出口 IP ——
+        ///   日志被「开始只读诊断」刷屏，而且每轮要 20~30 秒。
+        ///   clash-switch 里这两个是分开的方法（RunDiagnosis / RunDiagnosisAsync），
+        ///   移植时合并成一个就露出来了。
+        /// </summary>
+        void RunDiagnosis()
         {
-            var ignored = RunDiagnosisAsync(verbose);
+            var ignored = RunLightDiagnosisAsync();
+        }
+
+        async Task RunLightDiagnosisAsync()
+        {
+            if (_diagnosing || _switching) return;
+            try
+            {
+                var exit = _exit;
+                var alerts = await Task.Run(() => Core.Diagnose(Core.GetStatus(), exit));
+                if (IsDisposed || Disposing || _diagnosing || _exit != exit) return;
+
+                var key = string.Join("|", alerts.ToArray());
+                if (key == _diagKey) return;      // 没变化 → 不重复刷
+                _diagKey = key;
+
+                foreach (var a in alerts)
+                    Log("  ! " + a, Skin.Cur.Warning);
+            }
+            catch (Exception ex)
+            {
+                LogErr("状态检查失败 " + ex.Message);
+            }
         }
 
         /// <summary>
-        /// 诊断 —— 只读：复查出口、跑 DNS 泄露检测、列状态告警。
+        /// 完整诊断（**用户点「诊断」按钮时才跑**）：查出口 IP + 5 轮 DNS 检测 +
+        /// 状态告警，然后打一块「诊断结果」。
         ///
-        /// **只报告，不修复**（有自动修复是另一个按钮的事）。
-        /// 诊断期间禁用其他按钮、心跳跳过 —— 免得中途状态被别的动作改掉。
+        /// **只读** —— 只报告不修复（有自动修复是另一个按钮的事）。
+        /// 期间禁用其他按钮、心跳跳过 —— 免得中途状态被别的动作改掉。
         /// </summary>
-        async Task RunDiagnosisAsync(bool verbose)
+        async Task RunDiagnosisAsync()
         {
             if (_diagnosing || _switching || !_btnProxy.Enabled || !_btnDnsLeak.Enabled || NodeScan.Running)
             {

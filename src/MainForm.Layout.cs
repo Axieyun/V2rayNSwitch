@@ -668,7 +668,9 @@ namespace V2rayNSwitch
             // 右侧按钮的 Left 由 RelayoutLogInner 从右往左排，
             // 这里给初值只是为了让构造期不为 0。
             _btnDiagnose = UI.Button("诊断", 0, by, 72, 24);
-            _btnDiagnose.Click += (s, e) => RunDiagnosis(true);
+            // 按钮 → **完整**诊断（含 5 轮 DNS 检测）。心跳走的是另一条轻量路径
+            // （RunDiagnosis()，只查状态）—— 别把这两个搞混。
+            _btnDiagnose.Click += async (s, e) => await RunDiagnosisAsync();
             sec.Controls.Add(_btnDiagnose);
 
             _btnElevate = UI.Button("以管理员身份重启", 0, by, 128, 24);
