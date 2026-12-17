@@ -206,8 +206,9 @@ namespace V2rayNSwitch
                 }
                 if (SameSubnetProxy) parts.Add("同段有代理池");
                 // GeoIP 冲突：地理库说这个地方，Cloudflare 说另一个地方 ——
-                // ChatGPT / Claude 看 Cloudflare。
-                if (GeoConflict) parts.Add("⚠CF判" + CfCountry.ToUpperInvariant());
+                // ChatGPT / Claude 看 Cloudflare。带中文名（如「⚠CF判美国」）。
+                if (GeoConflict)
+                    parts.Add("⚠CF判" + ClaudeExit.CountryName(CfCountry));
                 return string.Join("·", parts.ToArray());
             }
 

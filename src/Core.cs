@@ -70,14 +70,18 @@ namespace V2rayNSwitch
 
         /// <summary>
         /// 冲突时给一行说明；没冲突返回空串。
-        /// 例：「Cloudflare 判 US，地理库判 BR —— ChatGPT/Claude 按 US 算」
+        /// 例：「Cloudflare 判美国 (US)，地理库判巴西 (BR) —— ChatGPT/Claude 按美国算」
+        ///
+        /// 带中文名 —— 只有「US / BR」这种两位代码不直观。
         /// </summary>
         public string GeoConflictText()
         {
             if (!GeoConflict) return "";
-            return "Cloudflare 判 " + CfCountry.ToUpperInvariant()
-                 + "，地理库判 " + GeoCountry.ToUpperInvariant()
-                 + " —— ChatGPT/Claude 按 " + CfCountry.ToUpperInvariant() + " 算";
+            var cf = CfCountry.ToUpperInvariant();
+            var geo = GeoCountry.ToUpperInvariant();
+            return "Cloudflare 判 " + ClaudeExit.CountryName(cf) + " (" + cf + ")"
+                 + "，地理库判 " + ClaudeExit.CountryName(geo) + " (" + geo + ")"
+                 + " —— ChatGPT/Claude 按" + ClaudeExit.CountryName(cf) + "算";
         }
     }
 

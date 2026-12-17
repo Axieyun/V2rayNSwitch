@@ -76,13 +76,15 @@ namespace V2rayNSwitch
                 }
             }
 
-            /// <summary>冲突说明；没冲突返回空串</summary>
+            /// <summary>冲突说明；没冲突返回空串（带中文名，只有代码不直观）</summary>
             public string GeoConflictText()
             {
                 if (!GeoConflict) return "";
-                return "Cloudflare 判 " + CfCountry.ToUpperInvariant()
-                     + "，地理库判 " + CountryCode.ToUpperInvariant()
-                     + " —— ChatGPT/Claude 按 " + CfCountry.ToUpperInvariant() + " 算";
+                var cf = CfCountry.ToUpperInvariant();
+                var geo = CountryCode.ToUpperInvariant();
+                return "Cloudflare 判 " + ClaudeExit.CountryName(cf) + " (" + cf + ")"
+                     + "，地理库判 " + ClaudeExit.CountryName(geo) + " (" + geo + ")"
+                     + " —— ChatGPT/Claude 按" + ClaudeExit.CountryName(cf) + "算";
             }
 
             public bool IsDatacenter;
