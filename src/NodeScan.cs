@@ -549,7 +549,12 @@ namespace V2rayNSwitch
             if (row.Ok)
             {
                 sb.Append("  ").Append(row.Ip.PadRight(16));
-                sb.Append("  ").Append((row.LocText() + "        ").Substring(0, 10));
+                // ⚠ 不能写 (LocText() + "        ").Substring(0, 10)：
+                //   LocText() 在地理信息查不到时返回 "" → 8 个空格 → 只有 8 字符
+                //   → Substring(0,10) 抛 ArgumentOutOfRangeException
+                //   一次异常就让整轮体检中止（「体检出错: 索引和长度必须引用该字符串内的位置」）。
+                // 用 PadRight 就不会越界（不足左补空格，超长不截断也无所谓）。
+                sb.Append("  ").Append(row.LocText().PadRight(10));
                 sb.Append("  ").Append(LevelWord(row.Level).PadRight(4));
                 sb.Append("  ").Append(row.AttrText());
                 if (row.DelayMs > 0) sb.Append("  ").Append(row.DelayMs).Append("ms");
@@ -559,6 +564,20 @@ namespace V2rayNSwitch
                 sb.Append("  ").Append(row.Note);
             }
             log(sb.ToString());
+        }
+
+        /// <summary>
+        /// 安全子串（截断到 max 个字符）。
+        ///
+        /// 原来直接用 .Substring(0, n) 的地方，n 大于字符串长度时会抛
+        /// ArgumentOutOfRangeException —— 一次异常中断整轮体检/报告。
+        /// 这个 helper 和 PadRight/PadLeft 一起用，保证不会越界。
+        /// </summary>
+        static string Cut(string s, int max)
+        {
+            if (s == null) return "";
+            if (max <= 0) return "";
+            return s.Length <= max ? s : s.Substring(0, max);
         }
 
         static string LevelWord(int lv)
