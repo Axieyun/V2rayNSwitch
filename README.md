@@ -244,6 +244,34 @@ dist/              输出
 - **`--node-scan` 依赖控制接口** —— v2rayN 默认开着，不用像 Clash 那样手工开启
 - **节点类型 MASQUE** —— velocore 特有（mihomo 的 masque 是 WARP 风格，字段不一样）
 
+### ⚠ 地理判定冲突（Cloudflare vs 地理库）
+
+同一个 IP，**Cloudflare 的 GeoIP 和 ip-api 那套可能给出不同国家**。
+**ChatGPT / Claude 用的是 Cloudflare 那一份** —— 所以会出现「选了巴西节点，
+但 ChatGPT 显示美元」。
+
+程序现在会在三处标出这个冲突：
+
+| 位置 | 显示 |
+|---|---|
+| `--status` | `⚠ 地区冲突: Cloudflare 判 US，地理库判 BR —— ChatGPT/Claude 按 US 算` |
+| `--ip-risk` | `⚠ 地区冲突  Cloudflare 判 US，地理库判 BR —— …` |
+| 节点体检 | 属性列加 `⚠CF判US` |
+
+**判据**：`Cloudflare loc=`（`cdn-cgi/trace`）vs 地理库（ip-api/ipwhois/geojs）的 countryCode。
+`Cloudflare` 只回显「请求方的出口」，所以只对**当前出口**有意义
+（查别的 IP 拿不到「CF 会把它判成哪」）。
+
+实测过一台机器的巴西节点：
+
+```
+ip-api / ipwhois / geojs → Brazil
+ipinfo + Cloudflare      → US
+```
+
+**这不是「假节点」**，是 GeoIP 数据库的分歧 —— Cloudflare 用的是 MaxMind 商业库，
+对某些小 ISP 的 IP 段归属判得不一样。
+
 ---
 
 ## 修复记录
