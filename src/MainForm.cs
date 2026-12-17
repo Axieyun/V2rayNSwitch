@@ -144,6 +144,40 @@ namespace V2rayNSwitch
         }
 
         /// <summary>
+        /// 打开「上次体检报告」（「使用教程」旁边的按钮）。
+        ///
+        /// 报告来自 `%LOCALAPPDATA%\V2rayNSwitch\node-scan-latest.json`
+        /// （NodeScanStore 存的那份）—— 所以**不用重跑 8~14 分钟的体检**
+        /// 也能看上次的全部结果。
+        ///
+        /// 复用 DocViewer 那个弹窗（和「使用教程」一样的窗口），
+        /// 支持复制 / 另存 —— 方便贴给别人看。
+        ///
+        /// 没存过就提示一句（在日志区），不弹空窗口。
+        /// </summary>
+        void ShowScanReport()
+        {
+            try
+            {
+                var rep = NodeScanStore.Load();
+                if (rep == null || rep.Rows.Count == 0)
+                {
+                    Log("", Skin.Cur.TextMuted);
+                    Log("还没有保存过体检报告 —— 跑一次「节点体检」就有了。", Skin.Cur.TextSecondary);
+                    return;
+                }
+
+                var text = NodeScanStore.Summary(rep) + "\r\n"
+                         + NodeScanStore.Format(rep);
+                DocViewer.Show(this, "上次体检报告", text, "node-scan-report.txt");
+            }
+            catch (Exception ex)
+            {
+                LogErr("打开体检报告失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>
         /// 启动自检 —— 后台跑 DNS 泄露 + IP 画像，结果写日志。
         ///
         /// 不阻塞界面：调用方不 await。
@@ -1533,8 +1567,24 @@ namespace V2rayNSwitch
         bool _recBusy;
         bool _recording;
 
+        /// <summary>
+        /// 当前是「全量体检」在跑（NodeScan.Run），还是「跟随模式」在记录。
+        ///
+        /// `_recording` 这两个模式都会设 true —— 所以点按钮时**必须先分清**，
+        /// 否则「取消」会去走 StopNodeRecordAndRank（那只是停下来出报告，
+        /// 根本不会中断 NodeScan.Run）。
+        /// </summary>
+        bool _scanRunning;
+
         void ToggleNodeScan()
         {
+            if (_scanRunning)
+            {
+                // 全量体检 → 真的取消：置 NodeScan.Cancel，让它在下一条之前退出
+                NodeScan.Cancel = true;
+                LogWarn("正在取消体检测试…（当前这条测完就停）");
+                return;
+            }
             if (!_recording) { var ignored = RunNodeScanAsync(); }
             else StopNodeRecordAndRank();
         }
@@ -1561,6 +1611,7 @@ namespace V2rayNSwitch
             Log("", Skin.Cur.TextMuted);
             Log("开始节点体检（每条节点单独实测，不碰你正在用的 v2rayN）…", Skin.Cur.Info);
             _recording = true;
+            _scanRunning = true;
             _btnNodeScan.Text = "取消";
             try
             {
@@ -1642,6 +1693,8 @@ namespace V2rayNSwitch
             finally
             {
                 _recording = false;
+                _scanRunning = false;
+                NodeScan.Cancel = false;
                 _btnNodeScan.Text = "节点体检";
             }
         }

@@ -17,6 +17,7 @@ namespace V2rayNSwitch
         Button _btnIpRisk;
         Button _btnNodeScan;
         Button _btnTutorial;
+        Button _btnScanReport;
         Button _btnClaudeExit;
         Button _btnV6Off, _btnV6On, _btnV6Doc;
         Label _lblV6;
@@ -664,6 +665,13 @@ namespace V2rayNSwitch
             _btnTutorial.ForeColor = Skin.Cur.Info;
             _btnTutorial.Click += (s, e) => Tutorial.Show(this);
             sec.Controls.Add(_btnTutorial);
+
+            // 上次体检报告（就在「使用教程」右边）
+            _btnScanReport = UI.Button("📋 体检报告", Metrics.Padding + 106, by, 100, 24);
+            _btnScanReport.BackColor = Skin.Cur.SuccessDim;
+            _btnScanReport.ForeColor = Skin.Cur.Success;
+            _btnScanReport.Click += (s, e) => ShowScanReport();
+            sec.Controls.Add(_btnScanReport);
 
             // 右侧按钮的 Left 由 RelayoutLogInner 从右往左排，
             // 这里给初值只是为了让构造期不为 0。
