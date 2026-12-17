@@ -143,7 +143,7 @@ if (-not (Test-Path $iconPath)) {
 # ---------------------------------------------------------------------------
 # 程序集版本信息
 # ---------------------------------------------------------------------------
-$ver = '1.0.2.0'
+$ver = '1.0.3.0'
 $asmInfo = Join-Path $env:TEMP ('v2raynswitch-asm-' + [guid]::NewGuid().ToString('N') + '.cs')
 @"
 using System.Reflection;
