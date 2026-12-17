@@ -143,7 +143,7 @@ if (-not (Test-Path $iconPath)) {
 # ---------------------------------------------------------------------------
 # 程序集版本信息
 # ---------------------------------------------------------------------------
-$ver = '1.0.3.0'
+$ver = '1.0.4.0'
 $asmInfo = Join-Path $env:TEMP ('v2raynswitch-asm-' + [guid]::NewGuid().ToString('N') + '.cs')
 @"
 using System.Reflection;
@@ -190,6 +190,11 @@ if ($iconPath -and (Test-Path $iconPath)) {
 $cscArgs += '/out:' + $exe
 $cscArgs += $asmInfo
 $srcDir = Join-Path $root 'src'
+# 高 DPI：声明 PerMonitorV2 感知（否则 Windows 会把窗口位图拉伸，模糊）
+$manifest = Join-Path $srcDir 'V2rayNSwitch.manifest'
+if (Test-Path $manifest) {
+  $cscArgs += ('/win32manifest:' + $manifest)
+}
 Get-ChildItem $srcDir -Filter '*.cs' | Sort-Object Name | ForEach-Object {
   $cscArgs += $_.FullName
 }

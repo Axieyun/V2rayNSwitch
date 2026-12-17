@@ -152,6 +152,20 @@ namespace V2rayNSwitch
     internal class FlatButton : Button
     {
         Color _normal, _hover, _press;
+        Color? _feedback;
+
+        /// <summary>
+        /// 按钮「反馈态」——显示切换结果（成功=绿 / 失败=红 / 进行中=蓝）。
+        ///
+        /// color = null 表示退回正常态（按 _normal/_hover/_press 画）。
+        /// </summary>
+        public void ShowResult(string label, Color? color)
+        {
+            Text = label;
+            _feedback = color;
+            Invalidate();
+        }
+
         bool _isHover, _isPress;
 
         public FlatButton(Color normal, Color hover, Color press)
@@ -177,7 +191,8 @@ namespace V2rayNSwitch
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            var baseColor = _isPress ? _press : (_isHover ? _hover : _normal);
+            var baseColor = _isPress ? _press : (_feedback ?? (_isHover ? _hover : _normal));
+            if (_feedback.HasValue && _isHover && !_isPress) baseColor = Lighten(baseColor, 1.06f);
 
             // 圆角填充（上亮下暗的微渐变，营造立体感）
             var rect = new Rectangle(0, 0, Width - 1, Height - 1);

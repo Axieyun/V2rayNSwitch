@@ -330,7 +330,7 @@ namespace V2rayNSwitch
             return SettingsPath();
         }
 
-        public const string Version = "1.0.3";
+        public const string Version = "1.0.4";
 
         /// <summary>
         /// 「我是一次提权重启交接过来的」标记。
@@ -2725,6 +2725,13 @@ namespace V2rayNSwitch
             public bool ProxyEnabled;
             public string ProxyServer = "";
 
+            /// <summary>TUN 网卡是否真的在运行（存在 + 状态「开启」）。</summary>
+            public bool TunUp { get { return TunAdapterExists && TunState == "开启"; } }
+            /// <summary>内核 TUN 状态读取失败（不能当成「关闭」）。</summary>
+            public bool TunReadFailed;
+            /// <summary>系统代理状态读取失败。</summary>
+            public bool ProxyReadFailed;
+
             // ---- v2rayN 特有 ----
             /// <summary>内核模式：rule / direct / global。direct = 不走代理（最常见的坑）</summary>
             public string ModeSummary = "";
@@ -2755,59 +2762,100 @@ namespace V2rayNSwitch
         {
             var list = new List<string>();
 
-            if (s == null) return list;
+            if (s == null) { list.Add("无法读取当前状态"); return list; }
 
-            // 1. 配置说 TUN 开着，网卡却不存在 —— 最常见
-            if (s.TunConfigEnabled && !s.TunAdapterExists)
+            // ---- TUN / 网卡 ----
+            if (s.TunReadFailed) list.Add("无法读取内核 TUN 状态，请确认内核正在运行");
+            if (s.TunState == "(未知)") list.Add("未能读取系统网卡状态");
+            else if (s.TunConfigEnabled && !s.TunUp)
+                list.Add(s.TunAdapterExists
+                    ? "内核已开启 TUN，但网卡 " + s.TunName + " 未运行"
+                    : "内核已开启 TUN，但未找到运行中的 TUN 网卡");
+            else if (!s.TunReadFailed && !s.TunConfigEnabled && s.TunUp)
+                list.Add("当前内核的 TUN 已关闭，系统仍有活动网卡 " + s.TunName + "，请核对归属");
+
+            if (s.TunConfigEnabled && s.AutoRoute == "关闭")
+                list.Add("TUN 自动路由已关闭，请核对自定义路由");
+
+            // ---- 系统代理 ----
+            if (s.ProxyReadFailed) list.Add("无法读取系统代理状态");
+            else if (s.ProxyEnabled && string.IsNullOrWhiteSpace(s.ProxyServer))
+                list.Add("系统代理开关已打开，但没有读到代理地址");
+            else if (!s.TunUp && !s.ProxyEnabled && s.TunState != "(未知)" && !s.TunReadFailed)
+                list.Add("未发现活动的 TUN 网卡，系统代理也已关闭。若已选择本地直连，可忽略此项");
+
+            // ---- 出口 / 时区 / 语言 ----
+            if (exit == null || !exit.Ok || string.IsNullOrWhiteSpace(exit.Ip)
+                || string.IsNullOrWhiteSpace(exit.Country))
+                list.Add("出口查询不完整，无法核对出口地区、时区和语言");
+            else if (exit.Source != "手动指定")
             {
-                list.Add("TUN 配置为开启，但系统里没有 TUN 网卡 —— v2rayN 内核没有加载新配置。");
-                list.Add("解决办法：在 v2rayN 界面里把 TUN 关掉再打开，或右键托盘「重启内核」。");
+                if (string.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
+                    list.Add("本次出口位于中国大陆，请确认是否符合预期");
+
+                if (s.TunConfigEnabled || s.TunUp || s.ProxyEnabled)
+                {
+                    string zone, lang;
+                    if (string.IsNullOrEmpty(s.Timezone) || string.IsNullOrEmpty(exit.Timezone)
+                        || !Data.TzMap.TryGetValue(exit.Timezone, out zone))
+                        list.Add("时区信息不足，未能核对系统时区");
+                    else if (!string.Equals(zone, s.Timezone, StringComparison.OrdinalIgnoreCase))
+                        list.Add("系统时区为 " + s.Timezone + "，出口参考时区为 " + zone);
+
+                    if (!Data.CountryLang.TryGetValue(exit.Country, out lang)
+                        || string.IsNullOrWhiteSpace(s.BrowserLang)
+                        || s.BrowserLang.StartsWith("("))
+                        list.Add("未能核对浏览器首选语言与出口地区");
+                    else
+                    {
+                        var first = s.BrowserLang.Split(',')[0].Trim();
+                        if (!string.Equals(first, lang, StringComparison.OrdinalIgnoreCase))
+                            list.Add("浏览器首选语言为 " + first + "，出口地区 " + exit.Country
+                                     + " 的参考语言为 " + lang);
+                    }
+                }
             }
 
-            // 2. 网卡不在，系统代理也没开 → 完全直连
-            if (!s.TunAdapterExists && !s.ProxyEnabled)
-            {
-                list.Add("TUN 关闭且系统代理未开启 —— 当前所有流量都是直连，出口 IP 显示本机真实地址。");
-            }
-
-            // 3. 出口在中国大陆
-            if (exit != null && exit.Ok && string.Equals(exit.Country, "CN", StringComparison.OrdinalIgnoreCase))
-            {
-                list.Add("出口 IP 属于中国大陆（" + exit.City + "）—— 代理没有生效。");
-            }
-
-            // 4. TUN 开着，但物理网卡还在用路由器 / 国内 DNS。
-            //    Windows 会把同一个查询并发发给所有网卡，检测页就会看到中国大陆解析器。
-            if (s.TunAdapterExists)
+            // ---- 网卡 DNS ----
+            // 只看网卡 DNS **不能**断定泄露（Windows 会把同一个查询并发发给所有网卡），
+            // 所以措辞是「是否泄露请以解析器实测为准」。
+            if (s.TunUp)
             {
                 try
                 {
                     foreach (var ni in GetUplinkAdapters())
                     {
-                        var v4 = ni.GetIPProperties().DnsAddresses
-                            .Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
-                            .Select(a => a.ToString()).ToArray();
-                        if (v4.Length == 0) continue;
-
-                        var domestic = v4.Any(ip =>
-                            ip.StartsWith("192.168.") || ip.StartsWith("10.") ||
-                            ip.StartsWith("172.16.") || ip.StartsWith("172.17.") ||
-                            ip.StartsWith("172.18.") || ip.StartsWith("172.19.") ||
-                            ip == "223.5.5.5" || ip == "119.29.29.29" || ip == "114.114.114.114");
-
-                        if (domestic)
-                        {
-                            list.Add(ni.Name + " 的 DNS 还是 " + string.Join(", ", v4) +
-                                     " —— 物理网卡仍在问路由器/运营商，检测页会报中国大陆 DNS 泄露。");
-                            list.Add("解决办法：以管理员身份运行本程序，重新切一次「全局 TUN 模式」。");
-                        }
+                        var local = ni.GetIPProperties().DnsAddresses
+                            .Where(IsLocalDns).ToArray();
+                        if (local.Length > 0)
+                            list.Add(ni.Name + " 配有内网或国内 DNS，是否泄露请以解析器实测为准");
                     }
                 }
-                catch { }
+                catch { list.Add("未能读取上行网卡 DNS"); }
             }
 
             return list;
         }
+
+        /// <summary>
+        /// 这个 DNS 地址是不是「内网或国内」的。
+        ///
+        /// 10/8、192.168/16、172.16/12（含 172.16~31）、以及几个国内公共 DNS。
+        /// </summary>
+        internal static bool IsLocalDns(IPAddress ip)
+        {
+            if (ip == null) return false;
+            var b = ip.GetAddressBytes();
+            if (b.Length != 4) return false;
+            return b[0] == 10
+                || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                || ip.ToString() == "223.5.5.5"
+                || ip.ToString() == "223.6.6.6"
+                || ip.ToString() == "119.29.29.29"
+                || ip.ToString() == "114.114.114.114";
+        }
+
         public static StatusInfo GetStatus()
         {
             var s = new StatusInfo
@@ -2906,10 +2954,30 @@ namespace V2rayNSwitch
                     s.TunState = "关闭";
                 }
             }
-            catch { s.TunState = "(未知)"; }
+            catch { s.TunState = "(未知)"; s.TunReadFailed = true; }
 
             // 网卡是否存在（配置说开着不代表真开着）
             s.TunAdapterExists = !string.IsNullOrEmpty(s.TunName);
+
+            // ---- AutoRoute ----
+            //
+            // ⚠ 这里原来**从来没有给 AutoRoute 赋值**（字段永远是 ""）。
+            //   ModeMatches() 里用 `AutoRoute == "开启"` 判断切换是否生效，
+            //   永远 false → 切完 TUN 也会显示「未确认生效」。
+            //   （PR #2 引入回读判断时发现的漏填）
+            //
+            // 值来自 GUI 配置的 TunModeItem.AutoRoute（guiNConfig.json）——
+            // 运行时接口 /configs 不返回这个字段。
+            try
+            {
+                if (V2Config.GuiConfigPath != null && File.Exists(V2Config.GuiConfigPath))
+                {
+                    string gerr;
+                    var gc = V2Config.ReadGui(out gerr);
+                    if (gc != null) s.AutoRoute = gc.TunAutoRoute ? "开启" : "关闭";
+                }
+            }
+            catch { }
 
             // 系统代理（IE/WinINET）
             try
@@ -2923,9 +2991,10 @@ namespace V2rayNSwitch
                         s.ProxyEnabled = pe != null && ToIntSafe(pe) != 0;
                         s.ProxyServer = (key.GetValue("ProxyServer") as string) ?? "";
                     }
+                    else s.ProxyReadFailed = true;
                 }
             }
-            catch { }
+            catch { s.ProxyReadFailed = true; }
 
             // 系统时区
             try
@@ -2962,7 +3031,7 @@ namespace V2rayNSwitch
         // =================================================================
         // 主流程
         // =================================================================
-        public static void RunSwitch(SwitchMode mode, SwitchOptions opts, Action<string> log)
+        public static bool RunSwitch(SwitchMode mode, SwitchOptions opts, Action<string> log)
         {
             log("");
             log("========== 切换到 " + (mode == SwitchMode.Proxy ? "全局 TUN 模式" : "本地直连模式") + " ==========");
@@ -3008,7 +3077,14 @@ namespace V2rayNSwitch
             // ---- 2. 写 v2rayN 配置 ----
             log("");
             log("[2/5] 写 v2rayN 配置（DNS 分路 + TUN）");
-            WriteClashConfig(mode, log);
+            // 写配置失败 → **停在这里**。后面几步会改系统时区/浏览器语言/网卡 DNS，
+            // 配置没写成却继续往下跑，会留下一套「半改」的状态 —— 更糟的是
+            // 界面还会说「完成」。所以直接回 false（PR #2 的行为）。
+            if (!WriteClashConfig(mode, log))
+            {
+                log("========== 已停止，未执行第 3 至 5 步 ==========");
+                return false;
+            }
 
             // ---- 3. 系统网络 + 时区 ----
             log("");
@@ -3079,6 +3155,7 @@ namespace V2rayNSwitch
 
             log("");
             log("========== 完成 ==========");
+            return true;
         }
     }
 

@@ -57,6 +57,7 @@ namespace V2rayNSwitch
         ToolTip _tips;
 
         // ---- 三个面板（Relayout 要按窗口尺寸重排它们）----
+        Panel _upper;                    // 可滚动容器：装状态区 + 操作区
         Panel _secStatus, _secAction, _secLog;
         StatusStrip _statusBar;
         Label _lblV6Hint;
@@ -83,8 +84,8 @@ namespace V2rayNSwitch
             {
                 if (WindowState == FormWindowState.Minimized) { HideToTray(); return; }
                 Relayout();
-                // 圆角裁剪区域必须跟着尺寸重算，否则拖大后多出来的部分会被裁掉
-                RefreshWindowCorners();
+                // 圆角不用管了 —— RoundCorners 用的是 DWM 原生圆角，
+                // Windows 会跟着窗口尺寸自己变（不再有「拖大被裁」的问题）。
             };
 
             // 从托盘恢复时立刻补刷一次状态。
@@ -130,59 +131,65 @@ namespace V2rayNSwitch
         // =====================================================================
         void Relayout()
         {
+            if (_changingDpi) return;
             if (_secStatus == null || _secAction == null || _secLog == null) return;
+            if (_upper == null) return;
             if (IsDisposed || Disposing) return;
 
-            int w = ClientSize.Width - Metrics.Gap * 3;
-            if (w < Metrics.MinW - Metrics.Gap * 3 - 40) w = Metrics.MinW - Metrics.Gap * 3 - 40;
-            if (w <= 0) return;
+            int gap = Px(Metrics.Gap);
+            int w = Math.Max(1, ClientSize.Width - gap * 2);
 
-            // ---- 状态区 ----
-            _secStatus.Bounds = new Rectangle(Metrics.Gap, Metrics.Gap,
-                w, Metrics.StatusSectionH);
-            RelayoutStatusInner(w);
+            int statusH = _statusBar != null ? _statusBar.Height : Px(22);
+            int usable = ClientSize.Height - statusH - gap * 3;
 
-            // ---- 操作区 ----
-            int actionY = _secStatus.Bottom + Metrics.Gap;
-            _secAction.Bounds = new Rectangle(Metrics.Gap, actionY,
-                w, Metrics.ActionSectionH);
+            int full = Px(Metrics.StatusSectionH) + gap + Px(Metrics.ActionSectionH);
+            int upperH = Math.Max(1, Math.Min(full, usable - Px(Metrics.LogSectionMinH)));
+            int logH = Math.Max(Px(Metrics.LogSectionMinH), usable - upperH);
+
+            // ---- 上区可滚动容器 ----
+            _upper.SuspendLayout();
+            _upper.Bounds = new Rectangle(gap, gap, w, upperH);
+
+            // 需要竖滚动条时把内宽减掉滚动条宽度，否则内容会被压到看不见
+            int innerW = Math.Max(Px(846),
+                w - (upperH < full ? Math.Max(Px(18), SystemInformation.VerticalScrollBarWidth) : 0));
+            Point scroll = _upper.AutoScrollPosition;
+
+            _secStatus.Bounds = new Rectangle(scroll.X, scroll.Y,
+                innerW, Px(Metrics.StatusSectionH));
+            _secAction.Bounds = new Rectangle(scroll.X,
+                scroll.Y + Px(Metrics.StatusSectionH) + gap,
+                innerW, Px(Metrics.ActionSectionH));
+            RelayoutStatusInner(innerW);
 
             // IPv6 提示行：宽度按面板可用空间算，别越过右边界
             if (_lblV6Hint != null)
             {
-                int hintLeft = Metrics.Padding + 542;
-                int hintW = w - hintLeft - Metrics.Padding;
-                _lblV6Hint.Width = Math.Max(80, hintW);
+                int hintLeft = _lblV6Hint.Left;
+                int hintW = innerW - hintLeft - Px(Metrics.Padding);
+                _lblV6Hint.Width = Math.Max(Px(80), hintW);
             }
 
-            // ---- 日志区：吃掉剩余高度 ----
-            int logY = _secAction.Bottom + Metrics.Gap;
-            // 扣掉状态栏高度，否则日志底部会被状态栏盖住
-            int statusH = _statusBar != null ? _statusBar.Height : 22;
-            int avail = ClientSize.Height - statusH - logY - Metrics.Gap;
-            int logH = Math.Max(Metrics.LogSectionMinH, avail);
+            _upper.ResumeLayout(true);
 
-            _secLog.Bounds = new Rectangle(Metrics.Gap, logY, w, logH);
+            // ---- 日志区：固定在底部，不随上区滚动 ----
+            _secLog.Bounds = new Rectangle(gap, upperH + gap * 2, w, logH);
             RelayoutLogInner();
         }
 
         /// <summary>状态区内部：值标签按面板宽度重算，右侧按钮贴边</summary>
         void RelayoutStatusInner(int panelW)
         {
-            int valueX = Metrics.Padding + 108;
-            // 右侧留 92 给「显示/隐藏」按钮（和原来一致）
-            int valueW = panelW - valueX - Metrics.Padding - 92;
-            if (valueW < 120) valueW = 120;
-
-            foreach (var v in new[] { _vExe, _vDir, _vStack, _vTz, _vLang, _vExit })
-                if (v != null) v.Width = valueW;
-
-            // TUN / DNS 行前面有徽章，值标签要再让位
-            if (_vTun != null) _vTun.Width = Math.Max(80, valueW - 80);
-            if (_vDns != null) _vDns.Width = Math.Max(80, valueW - 104);
+            int right = panelW - Px(92);
+            foreach (var v in new[] { _vExe, _vDir, _vStack, _vTz, _vLang, _vExit, _vTun, _vDns })
+            {
+                if (v == null) continue;
+                int ww = right - v.Left - Px(Metrics.Padding);
+                v.Width = Math.Max(Px(80), ww);
+            }
 
             if (_btnHideExit != null)
-                _btnHideExit.Left = panelW - 92;
+                _btnHideExit.Left = right;
         }
 
         /// <summary>日志区内部：文本框和底部按钮跟着面板走</summary>
@@ -190,27 +197,27 @@ namespace V2rayNSwitch
         {
             int panelW = _secLog.Width;
             int panelH = _secLog.Height;
+            int pad = Px(Metrics.Padding);
+            int by = panelH - Px(34);
 
             if (_log != null)
-                _log.Size = new Size(panelW - Metrics.Padding * 2,
-                    Math.Max(40, panelH - 62));
-
-            int by = panelH - 34;
+                _log.Size = new Size(Math.Max(1, panelW - pad * 2),
+                    Math.Max(Px(40), panelH - pad - Px(34) - Px(6)));
 
             // 底部一排按钮：左边一个教程，右边五个
             if (_btnTutorial != null) _btnTutorial.Top = by;
 
             // 右侧按钮从右往左排，间距 6
-            int x = panelW - Metrics.Padding;
-            x -= _btnClearLog != null ? _btnClearLog.Width : 42;
+            int x = panelW - pad;
+            x -= _btnClearLog != null ? _btnClearLog.Width : Px(42);
             if (_btnClearLog != null) { _btnClearLog.Left = x; _btnClearLog.Top = by; }
-            x -= 6 + (_btnDnsTest != null ? _btnDnsTest.Width : 84);
+            x -= Px(6) + (_btnDnsTest != null ? _btnDnsTest.Width : Px(84));
             if (_btnDnsTest != null) { _btnDnsTest.Left = x; _btnDnsTest.Top = by; }
-            x -= 6 + (_btnElevate != null ? _btnElevate.Width : 128);
+            x -= Px(6) + (_btnElevate != null ? _btnElevate.Width : Px(128));
             if (_btnElevate != null) { _btnElevate.Left = x; _btnElevate.Top = by; }
-            x -= 6 + (_btnDiagnose != null ? _btnDiagnose.Width : 72);
+            x -= Px(6) + (_btnDiagnose != null ? _btnDiagnose.Width : Px(72));
             if (_btnDiagnose != null) { _btnDiagnose.Left = x; _btnDiagnose.Top = by; }
-            x -= 6 + (_btnTheme != null ? _btnTheme.Width : 44);
+            x -= Px(6) + (_btnTheme != null ? _btnTheme.Width : Px(44));
             if (_btnTheme != null) { _btnTheme.Left = x; _btnTheme.Top = by; }
         }
 
@@ -220,12 +227,35 @@ namespace V2rayNSwitch
         void BuildWindow()
         {
             Text = "V2rayN 一键切换";
-            // 动态算尺寸，不要超过屏幕可用区域
-            Size = Metrics.FitToScreen();
+
+            // ---- 高 DPI：用系统真实的 DPI 算窗口尺寸 ----
+            // 要在 Handle 创建之前就设对尺寸：DPI 从屏幕取（还没 Handle）。
+            var work = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int dpi = 96;
+            try
+            {
+                using (var g = CreateGraphics()) dpi = (int)g.DpiX;
+            }
+            catch { }
+
+            AutoScaleMode = AutoScaleMode.None;
+            Size = Metrics.FitToScreen(work, dpi);
             MinimumSize = new Size(Metrics.MinW, Metrics.MinH);
-            StartPosition = FormStartPosition.CenterScreen;
-            // 如果屏幕真的很小，至少保证不超出
-            MaximizedBounds = Screen.PrimaryScreen.WorkingArea;
+            StartPosition = FormStartPosition.Manual;
+            Location = new Point(work.Left + (work.Width - Width) / 2,
+                                 work.Top + (work.Height - Height) / 2);
+            MaximizedBounds = work;
+
+            // 上面两个面板放进可滚动容器 —— 小屏 / 高 DPI 下可以滚着看，
+            // 日志区（含底部按钮）永远固定可见，不会被裁掉。
+            _upper = new Panel
+            {
+                AutoScroll = true,
+                TabIndex = 0,
+                BackColor = Skin.Cur.Bg0,
+            };
+            Controls.Add(_upper);
+
             Font = Fonts.Body;
             BackColor = Skin.Cur.Bg0;
             ForeColor = Skin.Cur.TextPrimary;
@@ -256,7 +286,7 @@ namespace V2rayNSwitch
                 ClientSize.Width - Metrics.Gap * 3, Metrics.StatusSectionH);
             // 不再靠 Anchor 单独管宽度 —— Relayout() 会按客户区统一算
             sec.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            Controls.Add(sec);
+            _upper.Controls.Add(sec);
             _secStatus = sec;
 
             int y = Metrics.Padding;
@@ -325,7 +355,7 @@ namespace V2rayNSwitch
             var sec = UI.Section("操作", Metrics.Gap, Metrics.Gap + Metrics.StatusSectionH + Metrics.Gap,
                 ClientSize.Width - Metrics.Gap * 3, Metrics.ActionSectionH);
             sec.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            Controls.Add(sec);
+            _upper.Controls.Add(sec);
             _secAction = sec;
 
             int y = Metrics.Padding + 6;

@@ -37,6 +37,13 @@ namespace V2rayNSwitch
             Core.Initialize(msg => Log(msg, Skin.Cur.TextMuted));
             tr("after Initialize");
 
+            // ---- 高 DPI 初始化 ----
+            // 必须在 handle 存在（Visible 之后）才能读到真实 DPI。
+            // 记住 96-DPI 逻辑布局 → 按当前 DPI 重缩放一遍；
+            // 之后跨屏收到 WM_DPICHANGED 会再走 ApplyDisplay。
+            try { InitializeDisplay(); } catch { }
+            tr("after InitializeDisplay");
+
             SyncUiFromSettings();
             tr("after SyncUiFromSettings");
             SetupToolTips();
@@ -386,33 +393,8 @@ namespace V2rayNSwitch
             try
             {
                 var t = Skin.Cur;
-                Native.RoundCorners(this, t.Radius + 2);
+                Native.RoundCorners(this);
                 Native.SetDarkTitleBar(this, t.Name == "dark");
-            }
-            catch { }
-        }
-
-        /// <summary>
-        /// 尺寸变化后重算圆角裁剪区域。
-        ///
-        /// Win10 上窗口圆角是靠 SetWindowRgn 裁出来的，区域大小在设置那一刻就固定了。
-        /// 只在启动时设一次的话，用户把窗口拖大，多出来的部分会被裁掉 ——
-        /// 这就是「拖拽变大变小有问题」的根因。
-        ///
-        /// 节流到 60ms：拖拽时 Resize 每秒触发几十次，
-        /// 每次都重建 GDI 区域会明显卡顿。
-        /// </summary>
-        DateTime _lastCornerRefresh = DateTime.MinValue;
-
-        void RefreshWindowCorners()
-        {
-            try
-            {
-                var now = DateTime.UtcNow;
-                if ((now - _lastCornerRefresh).TotalMilliseconds < 60) return;
-                _lastCornerRefresh = now;
-
-                Native.RefreshCorners(this, Skin.Cur.Radius + 2);
             }
             catch { }
         }
@@ -580,14 +562,31 @@ namespace V2rayNSwitch
                 _vExe.Text = ShortenPath(s.ClashExe, 70);
                 _vDir.Text = ShortenPath(s.ConfigDir, 70);
 
-                // TUN 三态
-                if (s.TunConfigEnabled && !s.TunAdapterExists)
+                // 用户手动在 v2rayN 里改了配置 → 「切换成功」的标记就失效了
+                if (!_switching && _confirmedMode.HasValue
+                    && !ModeMatches(_confirmedMode.Value, s))
+                    ClearModeResult();
+
+                // ---- TUN 三态（+ 读取失败 = 未知）----
+                //
+                // 判据用 TunUp（= 网卡存在 **且** 状态「开启」），不是只有 TunAdapterExists。
+                // 之前只看「网卡在不在」—— 网卡在但状态 Down 也会显示「已开启」，
+                // 那是假的。（PR #2 的修正）
+                if (s.TunReadFailed || s.TunState == "(未知)")
+                {
+                    _badgeTun.Set("未知", Skin.Cur.Warning, Skin.Cur.WarningDim);
+                    _vTun.Text = s.TunReadFailed ? "内核状态读取失败" : "无法读取网卡状态";
+                    _vTun.ForeColor = Skin.Cur.Warning;
+                }
+                else if (s.TunConfigEnabled && !s.TunUp)
                 {
                     _badgeTun.Set("异常", Skin.Cur.Danger, Skin.Cur.DangerDim);
-                    _vTun.Text = "配置已开启，但网卡未创建 —— 需要重载 v2rayN 内核";
+                    _vTun.Text = s.TunAdapterExists
+                        ? s.TunName + " 网卡未运行"
+                        : "内核已开启，但未找到 TUN 网卡";
                     _vTun.ForeColor = Skin.Cur.Danger;
                 }
-                else if (s.TunAdapterExists)
+                else if (s.TunUp && s.TunConfigEnabled)
                 {
                     _badgeTun.Set("已开启", Skin.Cur.Success, Skin.Cur.SuccessDim);
                     _vTun.Text = s.TunName;
@@ -597,9 +596,9 @@ namespace V2rayNSwitch
                 {
                     _badgeTun.Set("已关闭", s.ProxyEnabled ? Skin.Cur.Warning : Skin.Cur.Danger,
                         s.ProxyEnabled ? Skin.Cur.WarningDim : Skin.Cur.DangerDim);
-                    _vTun.Text = s.ProxyEnabled
+                    _vTun.Text = s.ProxyReadFailed ? "系统代理状态未知" : s.ProxyEnabled
                         ? "系统代理 " + s.ProxyServer + " 已开启"
-                        : "系统代理也未开启 → 全部直连";
+                        : "系统代理未开启";
                     _vTun.ForeColor = s.ProxyEnabled ? Skin.Cur.Warning : Skin.Cur.Danger;
                 }
 
@@ -696,7 +695,7 @@ namespace V2rayNSwitch
 
         async Task HeartbeatAsync()
         {
-            if (_beatBusy) return;
+            if (_beatBusy || _diagnosing || _switching) return;
             if (IsDisposed || Disposing) return;
             // 收在托盘时停跳：看不见的东西没必要每 4 秒读一次配置、每 12 秒发一次请求。
             // 恢复窗口时 VisibleChanged 会立刻补刷一次（见构造函数）。
@@ -856,53 +855,142 @@ namespace V2rayNSwitch
         }
 
         /// <summary>
-        /// 诊断（**读状态放到后台线程**）。
+        /// 诊断 —— 只读：复查出口、跑 DNS 泄露检测、列状态告警。
         ///
-        /// 原来这里同步调 Core.GetStatus()，而它被心跳每 12 秒触发一次 ——
-        /// 每次 200ms 上下，UI 线程被占住，用户感受就是「一直卡」。
-        ///
-        /// 现在：GetStatus + Diagnose 都扔线程池，只有最后的写日志回 UI 线程。
+        /// **只报告，不修复**（有自动修复是另一个按钮的事）。
+        /// 诊断期间禁用其他按钮、心跳跳过 —— 免得中途状态被别的动作改掉。
         /// </summary>
         async Task RunDiagnosisAsync(bool verbose)
         {
+            if (_diagnosing || _switching || !_btnProxy.Enabled || !_btnDnsLeak.Enabled || NodeScan.Running)
+            {
+                Log("正在切换或检测，请稍后再试。", Skin.Cur.Warning);
+                return;
+            }
+            _diagnosing = true;
+            _btnDiagnose.Enabled = _btnDnsLeak.Enabled = _btnProxy.Enabled = _btnLocal.Enabled = _btnNodeScan.Enabled = false;
+            _btnDiagnose.Text = "诊断中…";
+            Log("开始只读诊断 · 查询实际出口并进行 5 轮 DNS 检测", Skin.Cur.Info);
             try
             {
-                var exitSnap = _exit;      // 先取快照，别在后台线程里读字段
-                var r = await Task.Run(() =>
+                var query = Task.Run(() => Core.GetExitInfo());
+                var probe = Task.Run(() => DnsLeakProbe.Run(line => { }, 5));
+                await Task.WhenAll(new Task[] { query, probe });
+
+                var exit = await query;
+                var dns = await probe;
+                var result = await Task.Run(() =>
                 {
-                    var st = Core.GetStatus();
-                    var al = Core.Diagnose(st, exitSnap);
-                    return al;
+                    var status = Core.GetStatus();
+                    return new { State = status, Alerts = Core.Diagnose(status, exit) };
                 });
-                if (IsDisposed || Disposing || r == null) return;
+                if (IsDisposed || Disposing) return;
 
-                var alerts = r;
-                var key = string.Join("|", alerts.ToArray());
-                if (!verbose && key == _diagKey) return;
-                _diagKey = key;
+                var s = result.State;
+                var alerts = result.Alerts;
+                _diagKey = string.Join("|", alerts.ToArray());
 
-                if (alerts.Count == 0)
+                if (string.IsNullOrWhiteSpace(_txtCountry.Text))
                 {
-                    if (verbose) LogOk("未发现问题");
-                    return;
+                    _exit = exit;
+                    _exitError = null;
+                    RenderExit();
                 }
 
-                Log("", Skin.Cur.TextMuted);
+                Log("诊断结果  " + DateTime.Now.ToString("HH:mm:ss"), Skin.Cur.Info);
+                Log("  TUN " + (s.TunReadFailed ? "未知" : s.TunConfigEnabled ? "开启" : "关闭")
+                    + "  ·  网卡 " + s.TunName + " " + s.TunState
+                    + "  ·  系统代理 " + (s.ProxyReadFailed ? "未知" : s.ProxyEnabled ? "开启" : "关闭"),
+                    Skin.Cur.TextSecondary);
+                Log("  实测出口 " + (exit != null && exit.Ok && !string.IsNullOrWhiteSpace(exit.Ip)
+                        ? exit.Country + "  " + exit.Source : "未知")
+                    + "  ·  时区 " + s.Timezone + "  ·  首选语言 " + s.BrowserLang,
+                    Skin.Cur.TextSecondary);
+                Log("  " + dns.Verdict + "  ·  " + dns.Detail +
+                    (string.IsNullOrEmpty(dns.UserCc) ? "" : "  ·  检测出口 " + dns.UserCc.ToUpperInvariant()),
+                    dns.Leaked ? Skin.Cur.Danger
+                        : (dns.Resolvers.Count > 0 && !string.IsNullOrEmpty(dns.UserCc)) ? Skin.Cur.Success
+                        : Skin.Cur.Warning);
+
                 foreach (var a in alerts)
-                    Log((a.StartsWith("[") ? "  " : "  ! ") + a,
-                        a.Contains("中国大陆") || a.Contains("网卡") ? Skin.Cur.Danger : Skin.Cur.Warning);
+                    Log("  ! " + a, Skin.Cur.Warning);
+
+                if (dns.Leaked)
+                    LogErr("检测到 DNS 泄露，请检查解析器列表。");
+                else if (!(dns.Resolvers.Count > 0 && !string.IsNullOrEmpty(dns.UserCc)))
+                    Log("诊断未完成，DNS 证据不足，请稍后重试。", Skin.Cur.Warning);
+                else if (alerts.Count == 0)
+                    LogOk("本次诊断未发现异常");
+                else
+                    Log("诊断完成，" + alerts.Count + " 项需要核对。", Skin.Cur.Warning);
             }
             catch (Exception ex)
             {
-                LogErr("诊断失败: " + ex.Message);
+                LogErr("诊断未完成 " + ex.GetBaseException().Message);
+            }
+            finally
+            {
+                _diagnosing = false;
+                if (!IsDisposed && !Disposing)
+                {
+                    _btnDiagnose.Text = "诊断";
+                    _btnDiagnose.Enabled = _btnDnsLeak.Enabled = _btnProxy.Enabled = _btnLocal.Enabled = _btnNodeScan.Enabled = true;
+                }
             }
         }
 
         // =====================================================================
         // 切换模式
         // =====================================================================
+        bool _switching;
+        bool _diagnosing;
+        SwitchMode? _confirmedMode;
+
+        /// <summary>给测试覆盖用（DisplayTests 通过它注入假状态）。</summary>
+        protected virtual Core.StatusInfo ReadSwitchStatus() { return Core.GetStatus(); }
+
+        /// <summary>给测试覆盖用（DisplayTests 通过它模拟切换）。</summary>
+        protected virtual bool ExecuteSwitch(SwitchMode mode, SwitchOptions opts, Action<string> log)
+        {
+            return Core.RunSwitch(mode, opts, log);
+        }
+
+        /// <summary>
+        /// 清掉「切换成功/失败」的按钮反馈 —— 回到正常态（显示按钮本来的名字）。
+        ///
+        /// 什么时候调：心跳发现状态不再匹配用户刚切到的模式了
+        /// （用户又在 v2rayN 里改了配置），或者要开始下一轮切换。
+        /// </summary>
+        void ClearModeResult()
+        {
+            _confirmedMode = null;
+            var pb = _btnProxy as FlatButton;
+            var lb = _btnLocal as FlatButton;
+            if (pb != null) pb.ShowResult("全局 TUN 模式", null);
+            if (lb != null) lb.ShowResult("本地直连模式", null);
+        }
+
+        /// <summary>
+        /// 当前配置状态是否匹配「我刚刚切到的模式」。
+        ///
+        /// TUN 读取失败 / 状态未知 → 一律 false（不能当成成功）。
+        /// </summary>
+        static bool ModeMatches(SwitchMode mode, Core.StatusInfo state)
+        {
+            if (state == null || state.TunReadFailed || state.TunState == "(未知)") return false;
+            return mode == SwitchMode.Proxy
+                ? state.TunConfigEnabled && state.TunUp && state.AutoRoute == "开启"
+                : !state.TunConfigEnabled && !state.TunUp;
+        }
+
         async Task RunSwitchAsync(SwitchMode mode)
         {
+            if (_switching || _diagnosing || !_btnDnsLeak.Enabled)
+            {
+                LogWarn("已有切换或 DNS 检测在运行，请稍后再试。");
+                return;
+            }
+
             var opts = new SwitchOptions
             {
                 SkipTimezone = _chkTz.Checked,
@@ -929,11 +1017,32 @@ namespace V2rayNSwitch
             // 不能用当前配置状态判断（会死局，见 WatchTickAsync 的注释）。
             _lastMode = mode;
 
-            SetBusy(true, "执行中…");
+            _switching = true;
+            // 先把上一次的「切换成功/失败」标记清掉 ——
+            // 不然上一条按钮上的成功字样会一直挂着，跟这次的结果冲突。
+            ClearModeResult();
+            var button = (FlatButton)(mode == SwitchMode.Proxy ? _btnProxy : _btnLocal);
+            string label = button.Text;
+            button.ShowResult(label + " · 切换中…", Color.FromArgb(41, 97, 151));
+            SetBusy(true, "正在切换到" + label);
             Log("", Skin.Cur.TextMuted);
+
+            bool completed = false, confirmed = false;
             try
             {
-                await Task.Run(() => Core.RunSwitch(mode, opts, m => Log(m)));
+                completed = await Task.Run(() => ExecuteSwitch(mode, opts, m => Log(m)));
+
+                if (completed)
+                {
+                    // 写完配置后**回读** —— 不再直接信返回值。
+                    // TUN 网卡要等一会儿才起来，所以最多等 4 × 500ms。
+                    for (int attempt = 0; attempt < 4 && !IsDisposed; attempt++)
+                    {
+                        if (attempt > 0) await Task.Delay(500);
+                        var state = await Task.Run(() => ReadSwitchStatus());
+                        if (ModeMatches(mode, state)) { confirmed = true; break; }
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -941,25 +1050,26 @@ namespace V2rayNSwitch
             }
             finally
             {
-                SetBusy(false, "完成");
-                RefreshStatus();
-            RefreshIpv6Label();
-
-            // 初始化用户意图。
-            //
-            // 不能用当前配置状态推断 —— 那正是要修复的对象，会形成死局：
-            //   tun.enable=false → 推断成 Local → 不修复 → 永远修不好
-            //
-            // 合理假设：这个工具的主要用途就是「连上代理后对齐环境」，
-            // 默认认为用户想要 Proxy 模式。如果用户主动切到 Local，
-            // RunSwitchAsync 会覆盖这个值。
-            _lastMode = SwitchMode.Proxy;
+                _switching = false;
+                if (!IsDisposed && !Disposing)
+                {
+                    string result = confirmed ? "切换成功" : completed ? "未确认生效" : "切换失败";
+                    if (confirmed) _confirmedMode = mode;
+                    button.ShowResult(label + " · " + result,
+                        confirmed ? Color.FromArgb(9, 113, 86) : Color.FromArgb(163, 63, 45));
+                    SetBusy(false, label + " · " + result);
+                    if (confirmed) LogOk(label + "已生效");
+                    else LogWarn(label + result + "，请查看上方日志或点击诊断。");
+                    RefreshStatus();
+                    RefreshIpv6Label();
+                }
             }
         }
 
         void SetBusy(bool busy, string text)
         {
-            _btnProxy.Enabled = _btnLocal.Enabled = _btnRefresh.Enabled = _btnElevate.Enabled = !busy;
+            _btnDnsLeak.Enabled = _btnDiagnose.Enabled = _btnProxy.Enabled = _btnLocal.Enabled
+                = _btnRefresh.Enabled = _btnElevate.Enabled = !busy;
             _statusLabel.Text = text;
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }

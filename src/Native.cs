@@ -9,9 +9,9 @@ namespace V2rayNSwitch
     /// <summary>
     /// Win32 互操作。
     ///
-    /// 圆角在 Win11 有原生 DWM API（DWMWA_WINDOW_CORNER_PREFERENCE），
-    /// Win10 没有，只能用 SetWindowRgn 裁一个圆角矩形 —— 后者没有抗锯齿，
-    /// 边缘会有锯齿，但总比直角好。
+    /// 圆角用 Win11 的原生 DWM API（DWMWA_WINDOW_CORNER_PREFERENCE）。
+    /// **不再用 SetWindowRgn 手工裁剪** —— 那套没有抗锯齿、而且区域按设置那一刻
+    /// 的窗口尺寸算死，窗口一拖大就被裁掉（v4.7.0 那个问题的根因）。
     /// </summary>
     internal static class Native
     {
@@ -21,79 +21,41 @@ namespace V2rayNSwitch
 
         const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         const int DWMWCP_ROUND = 2;
-        const int DWMWCP_ROUNDSMALL = 3;
 
-        [DllImport("user32.dll")]
-        static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
-
-        [DllImport("gdi32.dll")]
-        static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
-
-        [DllImport("gdi32.dll")]
-        static extern bool DeleteObject(IntPtr hObject);
-
-        /// <summary>给窗口加圆角。Win11 用 DWM，Win10 回退到 Region。</summary>
-        public static void RoundCorners(Form form, int radius)
+        /// <summary>
+        /// 请求系统原生圆角（DWMWA_WINDOW_CORNER_PREFERENCE = 33）。
+        ///
+        /// 需要 Win11 22000+ 才会生效；旧版 Windows 会**静默忽略**（不报错），
+        /// 此时窗口是直角 —— 可接受（总比用 SetWindowRgn 裁出锯齿+裁掉控件好）。
+        /// </summary>
+        public static void RoundCorners(Form form)
         {
             if (form == null || form.Handle == IntPtr.Zero) return;
-
-            if (IsWin11())
+            int pref = DWMWCP_ROUND;
+            try
             {
-                int pref = DWMWCP_ROUND;
-                try
-                {
-                    DwmSetWindowAttribute(form.Handle, DWMWA_WINDOW_CORNER_PREFERENCE,
-                        ref pref, sizeof(int));
-                    return;
-                }
-                catch { }
+                DwmSetWindowAttribute(form.Handle, DWMWA_WINDOW_CORNER_PREFERENCE,
+                    ref pref, sizeof(int));
             }
-
-            ApplyRegion(form, radius);
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
         }
 
-        static void ApplyRegion(Form form, int radius)
+        /// <summary>取窗口当前所在显示器的 DPI（拿不到就用 Graphics.DpiX 兜底）。</summary>
+        [DllImport("user32.dll")]
+        static extern uint GetDpiForWindow(IntPtr window);
+
+        internal static int WindowDpi(Control window)
         {
             try
             {
-                // 用**客户区**尺寸，不是 form.Width/Height。
-                //
-                // form.Width 含左右边框（各约 8px）、Height 含标题栏和底边框，
-                // 用它算圆角区域会把窗口裁得比实际小 —— 表现为右下角缺一块，
-                // 而且拉伸时越来越明显。
-                //
-                // 这是原来就有的 bug，只是启动时窗口不大、差 16px 不明显，
-                // 一拖大就露馅。
-                var cs = form.ClientSize;
-                if (cs.Width <= 0 || cs.Height <= 0) return;
-
-                var rgn = CreateRoundRectRgn(0, 0, cs.Width + 1, cs.Height + 1,
-                    radius * 2, radius * 2);
-                if (rgn != IntPtr.Zero)
-                    SetWindowRgn(form.Handle, rgn, true);
-                // 注意：SetWindowRgn 成功后系统接管 rgn，不能 DeleteObject
+                int dpi = (int)GetDpiForWindow(window.Handle);
+                if (dpi > 0) return dpi;
             }
-            catch { }
-        }
+            catch (EntryPointNotFoundException) { }
 
-        /// <summary>
-        /// 窗口尺寸变了之后重新算圆角区域。
-        ///
-        /// ## 为什么必须有这个
-        ///
-        /// 原来只在启动时 ApplyCorners 一次，区域是按**当时的窗口尺寸**算死的。
-        /// 之后用户把窗口拖大，裁剪区域还是启动时那么大 ——
-        /// 超出的部分被 SetWindowRgn 裁掉（表现为窗口「长不大」、
-        /// 或者大片区域变黑/不刷新），往回缩也别扭。
-        ///
-        /// 这就是「窗口拖拽变大变小有问题」的直接原因。
-        /// Win11 走 DWM 原生圆角，不需要区域，直接跳过。
-        /// </summary>
-        public static void RefreshCorners(Form form, int radius)
-        {
-            if (form == null || form.Handle == IntPtr.Zero) return;
-            if (IsWin11()) return;      // DWM 自己会跟着尺寸变，不用管
-            ApplyRegion(form, radius);
+            using (var g = window.CreateGraphics())
+                return (int)g.DpiX;
         }
 
         // ---- 标题栏跟随主题 ----
@@ -119,22 +81,6 @@ namespace V2rayNSwitch
                 form.Invalidate();
             }
             catch { }
-        }
-
-        static bool _win11Checked;
-        static bool _isWin11;
-
-        public static bool IsWin11()
-        {
-            if (_win11Checked) return _isWin11;
-            _win11Checked = true;
-            try
-            {
-                var v = Environment.OSVersion.Version;
-                _isWin11 = v.Major >= 10 && v.Build >= 22000;
-            }
-            catch { _isWin11 = false; }
-            return _isWin11;
         }
 
         // ---- 窗口拖动（无边框时需要） ----

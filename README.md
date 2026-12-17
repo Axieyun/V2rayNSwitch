@@ -223,10 +223,13 @@ src/
   ClashApi.cs      兼容层             ← 新增
   MainForm.cs      主窗口
   MainForm.Layout.cs
+  MainForm.Display.cs   高 DPI / 跨屏（WM_DPICHANGED） ← 新增
+  V2rayNSwitch.manifest PerMonitorV2 DPI 感知         ← 新增
   ...
 tools/
   leakscan.ps1     脱敏扫描
-  patch-text*.ps1  移植时用的批量替换脚本（可删）
+  DisplayTests.cs  高 DPI / 布局 / 按钮状态机测试
+  DiagnosisTests.ps1  诊断逻辑 + 布局自检
 build.ps1          编译
 dist/              输出
 ```
@@ -318,10 +321,74 @@ V2rayNSwitch.exe --apply local    # 反向
 
 改成 `Axieyun/V2rayNSwitch`。
 
+### 1.0.4（2026-12-17）—— 从 clash-switch PR #2 移植的优化
+
+对应 [clash-switch](https://github.com/Axieyun/clash-switch) 的 v4.9.7（PR #2）。
+
+#### 圆角：`SetWindowRgn` 手工裁剪 → `DwmSetWindowAttribute(33, 2)`
+
+旧做法用 GDI 区域**手工裁圆角** —— 没抗锯齿、边缘锯齿，而且区域是用设置
+那一刻的窗口尺寸算死的（拖大就被裁掉 —— v4.7.0 那个问题的根因）。
+
+现在让 Windows 自己画整个边框和圆角：删掉 `SetWindowRgn` / `CreateRoundRectRgn` /
+`DeleteObject` 三个 P/Invoke，删掉 `IsWin11()` 判断和 `RefreshCorners` 那套。
+
+> 注：attribute 33 需要 Win11 22000+ 才生效；旧版 Windows 会**静默忽略**（窗口是直角）。
+
+#### 高 DPI + 跨屏
+
+新增 `src/MainForm.Display.cs`：
+
+- 记住 96-DPI 时的**逻辑**布局和字体
+- 收到 `WM_DPICHANGED` 就按新 DPI 重新算（`Px()` 四舍五入）—— 反复跨屏不累积取整误差
+- `GetDpiForWindow` 取真实 DPI（拿不到用 `Graphics.DpiX` 兜底）
+- 字体按 DPI 重新构造
+
+新增 `src/V2rayNSwitch.manifest`（`PerMonitorV2`），`build.ps1` 加了 `/win32manifest:`。
+
+**实测**：这台机器真实 DPI=120，窗口 = 1400×980（= 1120×960 逻辑 × 1.25）。
+
+#### 上区可滚动
+
+窗口把状态区 + 操作区放进 `AutoScroll` 容器（`_upper`），日志区固定在底部 ——
+小屏 / 高 DPI 下可以滚着看，**底部诊断入口永远不被裁掉**。
+
+`Metrics.MinH` 760 → **620**，`ActionSectionH` 282 → 292，`LogSectionMinH` 120 → 172。
+`FitToScreen(work, dpi)` 按 DPI 缩放（`1120×960` 逻辑单位）。
+
+#### 模式切换回读
+
+切完**不再直接信返回值** —— 回读 TUN 状态确认（最多 4 次 × 500ms）。
+按钮显示三种结果：`切换成功` / `未确认生效` / `切换失败`。
+
+配套新增 `StatusInfo.TunUp`（= 网卡存在 **且** 状态「开启」）/
+`TunReadFailed` / `ProxyReadFailed` —— 读不到状态时显示「未知」而不是误报「关闭」。
+
+**顺带修**：`StatusInfo.AutoRoute` 原来**从来没被赋值**（永远是 `""`）。
+`ModeMatches()` 用 `AutoRoute == "开启"` 判断 — 永远 false → 切换成功也会显示
+「未确认生效」。现在从 `guiNConfig.json` 的 `TunModeItem.AutoRoute` 读。
+
+#### 只读诊断
+
+「诊断」按钮改成**只读**：查出口 IP + 5 轮 DNS 检测，只报告不修复。
+诊断期间禁用其他按钮、心跳跳过（`_diagnosing` 标志）。
+
+`Core.Diagnose` 文案改准确（区分「内核开了 TUN 但网卡没运行」和「内核开了但没找到网卡」）。
+
+#### `RunSwitch` 返回 bool
+
+写配置失败 → **停止后续步骤**（原来 void，出错了也一路往下跑）。
+
+#### 测试
+
+- `tools/DisplayTests.cs` —— 高 DPI / 布局 / 按钮状态机（18 项）
+- `tools/DiagnosisTests.ps1` —— 诊断逻辑 + 布局断言（32 项）
+
 ---
 
 ## 版本
 
-`1.0.1` —— 移植 + 上面四个坑的修复。
+`1.0.4` —— 移植 + 上面这些修复。
 
 从 [clash-switch](https://github.com/Axieyun/clash-switch) 4.9.6 派生（那里面的 v4.6~4.9 记录是这个项目继承的历史教训，不是本项目的版本号）。
+

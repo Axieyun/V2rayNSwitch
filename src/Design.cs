@@ -142,46 +142,49 @@ namespace V2rayNSwitch
         public const int BigButtonHeight = 56;
         public const int Padding = 14;
 
-        // 窗口尺寸不再是固定值 —— 按屏幕可用区域动态计算。
+        // 窗口尺寸不再是固定值 —— 按屏幕可用区域 + DPI 动态计算。
         // 原来写死 940x900，在 1536x864（可用 824）的小屏上高度超出 76px，
         // 底部按钮被任务栏盖住。
-        public const int WindowW = 940;      // 期望宽度
-        public const int WindowH = 900;      // 期望高度
+        public const int WindowW = 1120;     // 期望宽度（96-DPI 逻辑单位）
+        public const int WindowH = 960;      // 期望高度（96-DPI 逻辑单位）
 
-        // ---- 最小尺寸由内容反推，不能凭感觉给 ----
+        // ---- 最小尺寸 ----
         //
-        // 原来是拍脑袋的 820 / 600，实测缩到那个尺寸：
-        //   · 820 宽：一批控件溢出 6~148px 被裁掉（「只关物理网卡…」超出 148px）
-        //   · 600 高：日志面板 top 是写死的 566，整个跑到窗口外面看不见了
+        // 宽度：操作区最右的内容是「自动修复」复选框
+        //       右边缘 = Padding(14) + 730 + 84 = 828
+        //       加面板右侧 Padding(14) → 面板需 842
+        //       面板宽 = 客户区 - Gap*3(24) → 客户区需 866
+        //       加左右边框约 16 → 窗口约 882，取 900 留余量
         //
-        // 现在的数值是量出来的：
-        //
-        //   宽度：操作区最右的内容是「自动修复」复选框
-        //         右边缘 = Padding(14) + 730 + 84 = 828
-        //         加面板右侧 Padding(14) → 面板需 842
-        //         面板宽 = 客户区 - Gap*3(24) → 客户区需 866
-        //         加左右边框约 16 → 窗口约 882，取 900 留余量
-        //
-        //   高度：Gap(8)+状态(236)+Gap(8)+操作(282)+Gap(8)+日志最小(120)
-        //         +Gap(8)+状态栏(22)+标题栏边框(39) ≈ 731，取 760（日志约 4 行）
+        // 高度 760 → 620：上面两个面板进了可滚动容器（_upper），
+        // 小屏下可以滚着看，所以最小高度可以低一些。
         public const int MinW = 900;
-        public const int MinH = 760;
+        public const int MinH = 620;
 
         /// <summary>三个面板的固定高度（日志区吃剩余空间）</summary>
         public const int StatusSectionH = 236;
-        public const int ActionSectionH = 282;
-        public const int LogSectionMinH = 120;
+        public const int ActionSectionH = 292;
+        public const int LogSectionMinH = 172;
 
         /// <summary>
-        /// 按当前屏幕算一个合适的窗口尺寸。
-        /// 留 40px 余量给标题栏和边框，不会贴满屏幕。
+        /// 按当前屏幕可用区域 + DPI 算一个合适的窗口尺寸。
+        ///
+        /// 逻辑尺寸 1120×960（96-DPI），按 dpi/96 缩放，
+        /// 但不超过 work 的边界（留出边距）。
         /// </summary>
+        public static Size FitToScreen(Rectangle work, int dpi = 96)
+        {
+            double scale = dpi / 96.0;
+            if (scale <= 0) scale = 1;
+            return new Size(
+                Math.Min((int)(WindowW * scale), Math.Max(1, work.Width - (int)(32 * scale))),
+                Math.Min((int)(WindowH * scale), Math.Max(1, work.Height - (int)(40 * scale))));
+        }
+
+        /// <summary>兼容旧调用（没有 DPI 参数时按主屏 96 DPI 算）</summary>
         public static Size FitToScreen()
         {
-            var wa = Screen.PrimaryScreen.WorkingArea;
-            int w = Math.Min(WindowW, wa.Width - 40);
-            int h = Math.Min(WindowH, wa.Height - 40);
-            return new Size(Math.Max(MinW, w), Math.Max(MinH, h));
+            return FitToScreen(Screen.PrimaryScreen.WorkingArea, 96);
         }
     }
 
