@@ -205,8 +205,21 @@ namespace V2rayNSwitch
                 _log.Size = new Size(Math.Max(1, panelW - pad * 2),
                     Math.Max(Px(40), panelH - pad - Px(34) - Px(6)));
 
-            // 底部一排按钮：左边一个教程，右边五个
-            if (_btnTutorial != null) _btnTutorial.Top = by;
+            // 底部一排按钮：左边两个（教程 / 体检报告），右边五个。
+            //
+            // ⚠ 这两个**必须都设 Top** —— 之前只设了教程的，体检报告那个
+            //   只在构造时给过一次位置；窗口一 resize，日志框变高把它盖住了
+            //   （用户截图里就看不到这个按钮）。
+            if (_btnTutorial != null)
+            {
+                _btnTutorial.Left = pad;
+                _btnTutorial.Top = by;
+            }
+            if (_btnScanReport != null)
+            {
+                _btnScanReport.Left = pad + _btnTutorial.Width + Px(6);
+                _btnScanReport.Top = by;
+            }
 
             // 右侧按钮从右往左排，间距 6
             int x = panelW - pad;
