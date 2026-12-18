@@ -353,6 +353,18 @@ namespace V2rayNSwitch
             if (!skip.Contains("ip-api")) providers.Add(FromIpApi);
             if (!skip.Contains("ipwho")) providers.Add(FromIpWhoIs);
             if (!skip.Contains("ipinfo")) providers.Add(FromIpInfo);
+            // 第 4 个源：ip.net.coffee —— **唯一会明确给 is_datacenter 的**
+            //
+            // 另外三个源里只有 ip-api 有 hosting/proxy/mobile 布尔字段，
+            // 而实测它对 211.102.x.x 这种「段注册在 CN、实际租给海外 IDC」的 IP
+            // 判 hosting=false（它只看注册段）。ipwho / ipinfo 完全不返回这些字段。
+            // ip.net.coffee 明确给了：
+            //   is_datacenter: true, company_type: "hosting",
+            //   datacenter_name: "itsidc.com", ai_verdict: {label:"IDC", confidence:99}
+            //
+            // 它默认是关的（设 CLASHSWITCH_SKIP_API=ipnet 可跳过）——
+            // 因为它是第 4 个源、会多花 2~3 秒（并发查，不叠加）。
+            if (!skip.Contains("ipnet")) providers.Add(FromIpNetCoffee);
 
             // ---- 2. 远程源：**全部查**，然后多数派 ----
             //
@@ -440,13 +452,34 @@ namespace V2rayNSwitch
                 p.AsOrg = winner.AsOrg;
                 p.Isp = winner.Isp;
                 p.Rdns = winner.Rdns;
-                p.IsDatacenter = winner.IsDatacenter;
-                p.IsResidential = winner.IsResidential;
-                p.IsVpn = winner.IsVpn;
-                p.IsProxy = winner.IsProxy;
-                p.IsMobile = winner.IsMobile;
                 p.Source = winner.Source;
             }
+
+            // ---- 布尔判定：**所有有效源取并集**，不是只取 winner ----
+            //
+            // ⚠ 这里踩过（2026-12-18，菲律宾节点 211.102.x.x）：
+            //   多源投票后 winner 是 ipwho.is —— 它**根本不返回 hosting 字段**，
+            //   于是 `IsDatacenter = false`，再落到「ASN 名称不像云厂商 → 住宅」
+            //   的兜底。可 ip.net.coffee 对同一个 IP 明确判 `is_datacenter: true`、
+            //   `company_type: hosting`、`datacenter_name: itsidc.com`、AI 判定 IDC。
+            //
+            //   只有 ip-api 的 FromIpApi 会设 IsDatacenter / IsProxy / IsMobile
+            //   （hosting/proxy/mobile 三个字段）。winner 换成别的源，这三个就丢了。
+            //
+            // 所以：**只要有任何源说它是机房/代理/VPN/Tor/移动，就算** ——
+            // 风险判定上「宁可信其有」比「漏判」好。
+            foreach (var r in valid)
+            {
+                if (r.IsDatacenter) p.IsDatacenter = true;
+                if (r.IsVpn) p.IsVpn = true;
+                if (r.IsProxy) p.IsProxy = true;
+                if (r.IsTor) p.IsTor = true;
+                if (r.IsMobile) p.IsMobile = true;
+            }
+            // IsResidential 只在**没有任何「危险」判定**时才成立
+            // （ipwho / ipinfo 不返回这些字段，它们那默认 false 不代表「住宅」）
+            p.IsResidential = winner != null && winner.IsResidential
+                && !p.IsDatacenter && !p.IsVpn && !p.IsProxy && !p.IsTor;
 
             // 地理源之间不一致 → 记到 LocalEvidence（显示时也能看到）
             // 但 Format 里会单独打一行「⚠ 地理源分歧」——别在「本地佐证」里
@@ -622,6 +655,60 @@ namespace V2rayNSwitch
                     p.AsOrg = org;
                 }
             }
+            return p;
+        }
+
+        /// <summary>
+        /// ip.net.coffee —— **唯一会明确给出 is_datacenter 的源**。
+        ///
+        /// ## 为什么必须加它
+        ///
+        /// 另外三个源里只有 ip-api 有 hosting/proxy/mobile 布尔字段，
+        /// 而它对「段注册在 CN、实际租给海外 IDC」的 IP 会判 hosting=false
+        /// （它只看注册段）。ipwho / ipinfo 完全不返回这些字段。
+        ///
+        /// 实测（2026-12-18，菲律宾节点 211.102.x.x）：
+        ///   ip-api      hosting=false          → 程序判「住宅」
+        ///   ipwho/ipinfo 无这些字段
+        ///   ip.net.coffee  is_datacenter=true, company_type=hosting,
+        ///                  datacenter_name=itsidc.com, ai_verdict=IDC (99%)
+        ///
+        /// 用户就是从 ip.net.coffee 的 Claude 页面看到「机房 IP」，和我们说的
+        /// 「住宅」矛盾。
+        ///
+        /// 它的响应里除了 is_datacenter，还有 is_proxy/is_vpn/is_tor/is_mobile/
+        /// abort_score/company_type/datacenter_name —— 字段很全。
+        /// 延迟 2~3 秒（并发查，不叠加）。
+        /// </summary>
+        static Profile FromIpNetCoffee(string ip)
+        {
+            var url = "https://ip.net.coffee/api/ipv2/lookup/" + ip;
+            var json = Core.HttpGet(url, 9000);
+            if (string.IsNullOrEmpty(json)) return null;
+            if (json.Contains("\"error\"")) return null;
+
+            var p = new Profile { Source = "ip.net.coffee" };
+            p.CountryCode = (Util.JsonField(json, "countryCode") ?? "").ToUpperInvariant();
+            p.Country = Util.JsonField(json, "country");
+            p.Region = Util.JsonField(json, "region");
+            p.City = Util.JsonField(json, "city");
+            p.Isp = Util.JsonField(json, "isp");
+            p.AsOrg = Util.JsonField(json, "company_name");
+
+            var asn = Util.JsonField(json, "asn");
+            if (!string.IsNullOrEmpty(asn) && asn != "null")
+                p.Asn = "AS" + asn;
+
+            p.IsDatacenter = Util.JsonBool(json, "is_datacenter");
+            p.IsProxy = Util.JsonBool(json, "is_proxy");
+            p.IsVpn = Util.JsonBool(json, "is_vpn");
+            p.IsTor = Util.JsonBool(json, "is_tor");
+            p.IsMobile = Util.JsonBool(json, "is_mobile");
+            p.IsResidential = !p.IsDatacenter && !p.IsProxy && !p.IsVpn && !p.IsTor;
+
+            var rdns = Util.JsonField(json, "rdns");
+            if (!string.IsNullOrEmpty(rdns) && rdns != "null") p.Rdns = rdns;
+
             return p;
         }
 
