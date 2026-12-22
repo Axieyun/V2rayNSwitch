@@ -181,6 +181,37 @@ namespace V2rayNSwitch
         }
 
         /// <summary>
+        /// 一次 cdn-cgi/trace 同时拿出口 IP 和 Cloudflare loc（失败返回 false）。
+        ///
+        /// 给节点体检用：以前是「QueryIpOnly 拿 ip → ProbeCfLoc 再发一次请求拿 loc」，
+        /// 两次串行请求；合并成一次，直接省掉一条节点末尾 6 秒的 ProbeCfLoc。
+        /// </summary>
+        public static bool ProbeTrace(int budgetMs, out string ip, out string cfCountry)
+        {
+            ip = "";
+            cfCountry = "";
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var url in TraceUrls)
+            {
+                var remain = budgetMs - (int)sw.ElapsedMilliseconds;
+                if (remain < 1200) break;
+                try
+                {
+                    var txt = Core.HttpGet(url, Math.Min(budgetMs, Math.Max(1500, remain)));
+                    if (string.IsNullOrEmpty(txt) || !txt.Contains("ip=")) continue;
+                    var gotIp = Field(txt, "ip");
+                    if (!Core.IsExitAddress(gotIp)) continue;
+                    var loc = Field(txt, "loc");
+                    ip = gotIp;
+                    cfCountry = (loc ?? "").ToLowerInvariant();
+                    return true;
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        /// <summary>
         /// 只查 **Cloudflare 的 GeoIP 判定**（`loc=`），不带其它任何事。
         ///
         /// 为什么需要它：同一个 IP，ip-api / ipwhois / geojs 说一个国家，
@@ -193,23 +224,8 @@ namespace V2rayNSwitch
         /// </summary>
         public static string ProbeCfLoc()
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            const int budgetMs = 6000;
-            foreach (var url in TraceUrls)
-            {
-                var remain = budgetMs - (int)sw.ElapsedMilliseconds;
-                if (remain < 1200) break;
-                try
-                {
-                    var txt = Core.HttpGet(url, Math.Min(4000, remain));
-                    if (string.IsNullOrEmpty(txt) || !txt.Contains("ip=")) continue;
-                    var loc = Field(txt, "loc");
-                    if (!string.IsNullOrEmpty(loc))
-                        return loc.ToLowerInvariant();
-                }
-                catch { }
-            }
-            return "";
+            string ip, cf;
+            return ProbeTrace(6000, out ip, out cf) ? cf : "";
         }
 
         // -----------------------------------------------------------------

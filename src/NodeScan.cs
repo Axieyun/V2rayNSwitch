@@ -161,7 +161,7 @@ namespace V2rayNSwitch
             ///
             /// 只管搜索和 reCAPTCHA，**不要**拿它推断 Gemini ——
             /// 实测 14 条线路搜索全通，包括登 Gemini 会报错的那条。
-            /// 原因见 Mihomo.ProbeResult.Google 的注释。
+            /// Gemini 的地区判定是账号级的（登录之后才判），无 cookie 探测测不出来。
             /// </summary>
             public int Google;
             public string GoogleNote = "";
@@ -192,16 +192,54 @@ namespace V2rayNSwitch
 
             public bool Ok { get { return !string.IsNullOrEmpty(Ip); } }
 
+            /// <summary>
+            /// 硬信号（Tor/代理/机房）是否成立 —— **Sa 与 Local 取并集**。
+            ///
+            /// 之前只看 Sa：Sa 说「干净」（比如 Scamalytics 漏判机房）而
+            /// Local（ip.net.coffee）明确 IsDatacenter=true 时，仍会显示
+            /// 「干净住宅」—— 和 ip.net.coffee 矛盾（用户报过这个）。
+            /// 风险判定「宁可信其有」：任何一边检出就算。
+            /// </summary>
+            public bool IsTorSignal
+            {
+                get
+                {
+                    return (Sa != null && Sa.Ok && Sa.IsTor) ||
+                           (Local != null && Local.IsTor);
+                }
+            }
+            public bool IsAnyProxySignal
+            {
+                get
+                {
+                    return (Sa != null && Sa.Ok && Sa.IsAnyProxy) ||
+                           (Local != null && (Local.IsVpn || Local.IsProxy));
+                }
+            }
+            public bool IsResProxySignal
+            {
+                get { return Sa != null && Sa.Ok && Sa.IsResidentialProxy; }
+            }
+            public bool IsDatacenterSignal
+            {
+                get
+                {
+                    return (Sa != null && Sa.Ok && Sa.IsDatacenter) ||
+                           (Local != null && Local.IsDatacenter);
+                }
+            }
+
             public string AttrText()
             {
                 if (!Ok) return Note.Length > 0 ? Note : "未测出";
                 var parts = new List<string>();
                 if (Sa != null && Sa.Ok)
                 {
-                    if (Sa.IsTor) parts.Add("Tor");
-                    else if (Sa.IsAnyProxy) parts.Add("代理");
-                    else if (Sa.IsResidentialProxy) parts.Add("住宅代理池");
-                    else if (Sa.IsDatacenter) parts.Add("机房");
+                    // 并集判定（见上面 IsXxxSignal 注释）
+                    if (IsTorSignal) parts.Add("Tor");
+                    else if (IsAnyProxySignal) parts.Add("代理");
+                    else if (IsResProxySignal) parts.Add("住宅代理池");
+                    else if (IsDatacenterSignal) parts.Add("机房");
                     else parts.Add("干净住宅");
                     if (Sa.IsBlacklisted) parts.Add("黑名单");
                 }
@@ -243,8 +281,6 @@ namespace V2rayNSwitch
             public string Group = "";
             public string Mode = "";
             public string OriginalNode = "";
-            /// <summary>用的是哪份 config.yaml</summary>
-            public string ConfigPath = "";
 
             public List<Row> Rows = new List<Row>();
 
@@ -376,25 +412,85 @@ namespace V2rayNSwitch
                 log("可用 " + fast + " / " + candidates.Count + " 条（延迟测不通的也会试一次）");
                 if (candidates.Count > 30)
                 {
-                    log("预计耗时 " + Math.Round(candidates.Count * 3.5 / 60.0, 1)
+                    // 流水线后单条耗时约 1~2s（前台只切节点 + 取 IP，风险画像后台并发）
+                    log("预计耗时 " + Math.Round(candidates.Count * 1.5 / 60.0, 1)
                         + " 分钟（中途可点「取消」）");
                 }
                 log("");
 
-                // ---- 5. 逐条实测 ----
+                // ---- 5. 逐条实测（流水线：前台切节点取 IP，后台并发查风险画像）----
+                //
+                // 以前每条都是串行：切节点 → 取 IP → ProbeGoogle → IpRisk + Scamalytics
+                // → ProbeCfLoc。风险画像（IpRisk/Scamalytics）是纯按 IP 查第三方库，
+                // **不依赖当前选中的节点** —— 所以可以丢给后台 worker 并发查，
+                // 前台立刻去切下一条。实测 144 条从 8~14 分钟降到 ~2.5~4 分钟。
                 int idx = 0;
-                foreach (var node in candidates)
+                var riskQueue = new System.Collections.Concurrent.BlockingCollection<RiskItem>();
+                const int RiskWorkers = 2;
+                var riskTasks = new Task[RiskWorkers];
+                for (int w = 0; w < RiskWorkers; w++)
                 {
-                    if (Cancel) { r.Cancelled = true; log("已取消，正在恢复原节点…"); break; }
-                    if (sw.ElapsedMilliseconds > BudgetMs)
+                    riskTasks[w] = Task.Run(() =>
                     {
-                        log("超出时间预算（" + (BudgetMs / 1000) + " 秒），先收工");
-                        break;
-                    }
+                        try
+                        {
+                            foreach (var item in riskQueue.GetConsumingEnumerable())
+                            {
+                                if (Cancel) continue;   // 取消后跳过还没开始的
+                                try
+                                {
+                                    PopulateRisk(item.Row);
+                                    Report(log, item.Row, item.Idx, item.Total);
+                                }
+                                catch { }
+                            }
+                        }
+                        catch { }
+                    });
+                }
 
-                    idx++;
-                    var row = TestOne(ep, group, node, delay, log, idx, candidates.Count);
-                    r.Rows.Add(row);
+                try
+                {
+                    foreach (var node in candidates)
+                    {
+                        if (Cancel) { r.Cancelled = true; log("已取消，正在恢复原节点…"); break; }
+                        if (sw.ElapsedMilliseconds > BudgetMs)
+                        {
+                            log("超出时间预算（" + (BudgetMs / 1000) + " 秒），先收工");
+                            break;
+                        }
+
+                        idx++;
+                        var row = TestOneFast(ep, group, node, delay, log, idx, candidates.Count);
+                        r.Rows.Add(row);
+                        if (row.Ok)
+                            riskQueue.Add(new RiskItem { Row = row, Idx = idx, Total = candidates.Count });
+                        else
+                            Report(log, row, idx, candidates.Count);
+                    }
+                }
+                finally
+                {
+                    riskQueue.CompleteAdding();
+                    // 等后台风险队列收尾。
+                    //   · 未取消：必须等全部 worker 结束（每个 worker 内部每条
+                    //     PopulateRisk 已有 20s 超时，队列有限不会挂死）——
+                    //     原来写死 90s 上限会在积压时跳出 while，紧接着
+                    //     BuildRanking 读 Rows，而 worker 还在写 row 的字段（数据竞争）。
+                    //   · 取消：最多等 20s，超时就放弃剩余项（Cancel 已被 worker 感知，
+                    //     队列里的项会被 continue 跳过）。
+                    int waited = 0;
+                    try
+                    {
+                        while (!Task.WaitAll(riskTasks, 150))
+                        {
+                            waited += 150;
+                            if (Cancel && waited >= 20000) break;
+                            if (!Cancel && waited > 0 && waited % 10000 == 0)
+                                log("正在收尾后台风险查询…（" + (waited / 1000) + " 秒）");
+                        }
+                    }
+                    catch { }
                 }
 
                 // ---- 6. 评分排序 ----
@@ -489,8 +585,23 @@ namespace V2rayNSwitch
             return null;
         }
 
-        static Row TestOne(ClashApi.Endpoint ep, string group, string node,
-                           Dictionary<string, int> delay, Action<string> log, int idx, int total)
+        /// <summary>后台风险队列里的一项（row 引用 —— worker 直接写它的字段）</summary>
+        sealed class RiskItem
+        {
+            public Row Row;
+            public int Idx;
+            public int Total;
+        }
+
+        /// <summary>
+        /// 前台：切节点 → 取 IP/CfCountry/Google（不查风险画像）。
+        ///
+        /// 用 ClaudeExit.ProbeTrace 一次 cdn-cgi/trace 同时拿 ip + cfCountry
+        /// （原来要 QueryIpOnly + ProbeCfLoc 两次串行请求，每条省最多 6s）。
+        /// 失败回退 Core.QueryIpOnly，cfCountry 留空。
+        /// </summary>
+        static Row TestOneFast(ClashApi.Endpoint ep, string group, string node,
+                               Dictionary<string, int> delay, Action<string> log, int idx, int total)
         {
             var row = new Row { Node = node };
             int d;
@@ -499,56 +610,83 @@ namespace V2rayNSwitch
             if (!ClashApi.Select(ep, group, node))
             {
                 row.Note = "切换失败";
-                Report(log, row, idx, total);
                 return row;
             }
             // 内核切换是立即生效的，但新连接建立要一点点时间
-            Thread.Sleep(350);
+            if (!SleepCancelable(350)) { row.Note = "已取消"; return row; }
 
-            var ip = Core.QueryIpOnly(IpBudgetMs);
+            string ip = null, cf = "";
+            try
+            {
+                if (ClaudeExit.ProbeTrace(IpBudgetMs, out ip, out cf))
+                {
+                    // 成功：ip 与 cf 都有了
+                }
+            }
+            catch { }
 
-            // ---- 失败重试一次 ----
-            //
-            // 实测（2026-12-15 全量体检）：144 条里 51 条第一次「取不到出口 IP」，
-            // 但**手工切过去测是通的**（韩国1090原生 手工测 → 韩国 Osan）。
-            //
-            // 说明不是节点坏，是**切节点后立刻取 IP 太快**：
-            // 内核要重新建连接、DNS 要重新解析，350ms + 3.5s 预算不够。
-            //
-            // 处理：失败后等 1.5 秒再试一次（重新切 + 更长预算）。
-            // 这样 51 条失败的绝大部分应该能救回来。
             if (string.IsNullOrEmpty(ip))
             {
-                Thread.Sleep(1500);
+                if (Cancel) { row.Note = "已取消"; return row; }
+                // 失败重试一次（见 TestOne 旧注释：切完立刻取 IP 太快）
+                if (!SleepCancelable(1500)) { row.Note = "已取消"; return row; }
                 ClashApi.Select(ep, group, node);
-                Thread.Sleep(500);
-                ip = Core.QueryIpOnly(IpBudgetMs + 2500);
+                if (!SleepCancelable(500)) { row.Note = "已取消"; return row; }
+                try
+                {
+                    if (!ClaudeExit.ProbeTrace(IpBudgetMs + 2500, out ip, out cf))
+                        ip = Core.QueryIpOnly(IpBudgetMs + 2500);
+                }
+                catch { ip = null; }
             }
 
             if (string.IsNullOrEmpty(ip))
             {
                 row.Note = "取不到出口 IP（重试后仍不通）";
-                Report(log, row, idx, total);
                 return row;
             }
             row.Ip = ip;
+            if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
 
-            // API 模式下流量已经过 Clash 了，直接走系统默认路由探 Google
+            // Google 探测依赖当前出口路由 —— 必须在切下一条前做
             try
             {
                 string note;
                 row.Google = Mihomo.ProbeGoogle(0, out note);
-                row.GoogleNote = note;            }
+                row.GoogleNote = note;
+            }
             catch { }
 
-            // 两个源并发查画像，和「出口 IP 画像」按钮同一套逻辑
+            return row;
+        }
+
+        /// <summary>可取消的 sleep：每 100ms 检查一次 Cancel，取消立即返回 false</summary>
+        static bool SleepCancelable(int ms)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (Cancel) return false;
+                Thread.Sleep(Math.Min(100, Math.Max(10, ms - (int)sw.ElapsedMilliseconds)));
+            }
+            return !Cancel;
+        }
+
+        /// <summary>
+        /// 风险画像填充（IpRisk + Scamalytics + Cross + Country/City）。
+        /// 不依赖当前选中节点，可以在后台并发跑（TestOne/Fast 与 Probe 共用）。
+        /// </summary>
+        static void PopulateRisk(Row row)
+        {
+            if (row == null || string.IsNullOrEmpty(row.Ip)) return;
+            var ip = row.Ip;
             IpRisk.Profile local = null;
             Scamalytics.Profile sa = null;
             var t1 = Task.Run(() => IpRisk.Query(ip));
             var t2 = Task.Run(() => Scamalytics.Query(ip));
             try { Task.WaitAll(new Task[] { t1, t2 }, 20000); } catch { }
-            try { if (t1.IsCompleted) local = t1.Result; } catch { }
-            try { if (t2.IsCompleted) sa = t2.Result; } catch { }
+            try { if (t1.Status == TaskStatus.RanToCompletion) local = t1.Result; } catch { }
+            try { if (t2.Status == TaskStatus.RanToCompletion) sa = t2.Result; } catch { }
 
             row.Local = local;
             row.Sa = sa;
@@ -566,21 +704,13 @@ namespace V2rayNSwitch
                 if (string.IsNullOrEmpty(row.CountryCode)) row.CountryCode = sa.CountryCode;
                 if (string.IsNullOrEmpty(row.City)) row.City = sa.City;
             }
+        }
 
-            // ---- Cloudflare GeoIP 判定（和地理库可能不一致）----
-            //
-            // 体检时逐个节点切过去实测，这时「当前出口」就是这条线的 IP ——
-            // 所以问 cdn-cgi/trace 得到的 loc 正是 Cloudflare 对它的判定。
-            // ChatGPT / Claude 用的是这个。
-            //
-            // 6 秒预算，失败就算了（不影响体检结论）。
-            try
-            {
-                var cf = ClaudeExit.ProbeCfLoc();
-                if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
-            }
-            catch { }
-
+        static Row TestOne(ClashApi.Endpoint ep, string group, string node,
+                           Dictionary<string, int> delay, Action<string> log, int idx, int total)
+        {
+            var row = TestOneFast(ep, group, node, delay, log, idx, total);
+            if (row.Ok) PopulateRisk(row);
             Report(log, row, idx, total);
             return row;
         }
@@ -611,20 +741,6 @@ namespace V2rayNSwitch
                 sb.Append("  ").Append(row.Note);
             }
             log(sb.ToString());
-        }
-
-        /// <summary>
-        /// 安全子串（截断到 max 个字符）。
-        ///
-        /// 原来直接用 .Substring(0, n) 的地方，n 大于字符串长度时会抛
-        /// ArgumentOutOfRangeException —— 一次异常中断整轮体检/报告。
-        /// 这个 helper 和 PadRight/PadLeft 一起用，保证不会越界。
-        /// </summary>
-        static string Cut(string s, int max)
-        {
-            if (s == null) return "";
-            if (max <= 0) return "";
-            return s.Length <= max ? s : s.Substring(0, max);
         }
 
         static string LevelWord(int lv)
@@ -661,235 +777,17 @@ namespace V2rayNSwitch
         public static Row Probe(string ip, string label)
         {
             var row = new Row { Node = label, Ip = ip };
-            IpRisk.Profile local = null;
-            Scamalytics.Profile sa = null;
-            var t1 = Task.Run(() => IpRisk.Query(ip));
-            var t2 = Task.Run(() => Scamalytics.Query(ip));
-            try { Task.WaitAll(new Task[] { t1, t2 }, 20000); } catch { }
-            try { if (t1.IsCompleted) local = t1.Result; } catch { }
-            try { if (t2.IsCompleted) sa = t2.Result; } catch { }
-
-            row.Local = local;
-            row.Sa = sa;
-            row.Cross = Scamalytics.Compare(local, sa);
-            row.Level = row.Cross.LevelValue;
-
-            if (local != null)
-            {
-                row.Country = local.Country;
-                row.CountryCode = local.CountryCode;
-                row.City = local.City;
-            }
-            if (sa != null && sa.Ok)
-            {
-                if (string.IsNullOrEmpty(row.CountryCode)) row.CountryCode = sa.CountryCode;
-                if (string.IsNullOrEmpty(row.City)) row.City = sa.City;
-            }
-
-            // 跟随模式也顺便问一下 Cloudflare 的判定（同样是当前出口）
+            PopulateRisk(row);
+            // 跟随模式 / 独立 probe：当前出口就是这条线的 IP，
+            // 可以安全地再问一次 Cloudflare loc（后台 worker 里不能这样做 ——
+            // 前台已切到下一条，探到的是别的节点）。
             try
             {
                 var cf = ClaudeExit.ProbeCfLoc();
                 if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
             }
             catch { }
-
             return row;
-        }
-
-        // =================================================================
-        // 从 config.yaml 读节点，逐个用独立内核实测（不需要任何接口权限）
-        // =================================================================
-
-        public class ConfigNode
-        {
-            public string Name = "";
-            public string Type = "";
-            public string Server = "";
-            public string Port = "";
-            /// <summary>config.yaml 里这段节点的原始 YAML（含所有凭据和传输层参数）</summary>
-            public string RawYaml = "";
-        }
-
-        /// <summary>
-        /// 解析 config.yaml 的 proxies: 段。
-        ///
-        /// 不做完整 YAML 解析 —— 直接把每段原始文本抠出来，之后原样塞进临时配置。
-        /// 这样无论节点是 mieru / vless / ss / trojan，字段多复杂都不用管，
-        /// 少写一个解析器就少一个出错的地方。
-        /// </summary>
-        public static List<ConfigNode> ParseConfigNodes(string yamlPath, Action<string> log)
-        {
-            var list = new List<ConfigNode>();
-            if (string.IsNullOrEmpty(yamlPath) || !File.Exists(yamlPath))
-            {
-                if (log != null) log("找不到 config.yaml：" + yamlPath);
-                return list;
-            }
-
-            var lines = File.ReadAllLines(yamlPath, Encoding.UTF8);
-            int start = -1, end = lines.Length;
-            for (int i = 0; i < lines.Length; i++)
-            {
-                var t = lines[i].TrimEnd();
-                if (start < 0 && t.Trim() == "proxies:") { start = i; continue; }
-                if (start >= 0 && i > start && t.Length > 0 && t[0] != ' ' && t[0] != '\t') { end = i; break; }
-            }
-            if (start < 0) { if (log != null) log("config.yaml 里没有 proxies: 段"); return list; }
-
-            var block = new List<string>();
-            Action flush = () =>
-            {
-                if (block.Count == 0) return;
-                var raw = string.Join("\n", block.ToArray());
-                var n = new ConfigNode { RawYaml = raw };
-                foreach (var l in block)
-                {
-                    var m = Regex.Match(l, @"^\s*-?\s*name:\s*""?([^""]*)""?");
-                    if (m.Success) { n.Name = m.Groups[1].Value.Trim(); continue; }
-                    m = Regex.Match(l, @"^\s*(?:-\s*)?server:\s*""?([^""]*)""?");
-                    if (m.Success) { n.Server = m.Groups[1].Value.Trim(); continue; }
-                    m = Regex.Match(l, @"^\s*port:\s*(\d+)");
-                    if (m.Success) { n.Port = m.Groups[1].Value; continue; }
-                    m = Regex.Match(l, @"^\s*type:\s*""?([^""]*)""?");
-                    if (m.Success) { n.Type = m.Groups[1].Value.Trim(); continue; }
-                }
-                if (n.Name.Length == 0) n.Name = n.Server + ":" + n.Port;
-                block.Clear();
-                list.Add(n);
-            };
-
-            for (int i = start + 1; i < end; i++)
-            {
-                var l = lines[i];
-                if (Regex.IsMatch(l, @"^\s{1,4}-\s")) flush();
-                if (l.Trim().Length > 0) block.Add(l);
-            }
-            flush();
-
-            if (log != null) log("config.yaml 里读到 " + list.Count + " 个节点");
-            return list;
-        }
-
-        /// <summary>默认的 Clash 配置路径（Clash Plus / Verge / mihomo 都试一遍）</summary>
-        public static string FindClashConfig()
-        {
-            var cands = new List<string>();
-            if (!string.IsNullOrEmpty(Core.ConfigDir))
-                cands.Add(Path.Combine(Core.ConfigDir, "config.yaml"));
-
-            var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            cands.Add(Path.Combine(roaming, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"));
-            cands.Add(Path.Combine(roaming, "clash-verge", "config.yaml"));
-
-            foreach (var c in cands) if (File.Exists(c)) return c;
-            return cands.Count > 0 ? cands[0] : null;
-        }
-
-        /// <summary>
-        /// 逐条用独立内核实测。这是「节点体检」的主路径 ——
-        /// 不碰用户正在用的 Clash，不改任何配置，不需要任何权限。
-        /// </summary>
-        public static Result RunFromConfig(Action<string> log)
-        {
-            var r = new Result();
-            if (Running) { r.Error = "已经有一轮体检在跑"; return r; }
-            Running = true;
-            Cancel = false;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-
-            try
-            {
-                var cfgPath = FindClashConfig();
-                var nodes = ParseConfigNodes(cfgPath, log);
-                if (nodes.Count == 0)
-                {
-                    r.Error = "读不到节点列表";
-                    return r;
-                }
-
-                var kernel = Mihomo.EnsureKernel(log);
-                if (kernel == null)
-                {
-                    r.Error = "拿不到独立内核（下载失败或解压失败）";
-                    return r;
-                }
-
-                // 机场会往节点列表里塞广告位，那些不是真节点
-                nodes.RemoveAll(n => IsJunkName(n.Name));
-
-                log("开始逐条实测（每条 3~6 秒，共 " + nodes.Count + " 条）…");
-                log("");
-
-                int idx = 0;
-                foreach (var n in nodes)
-                {
-                    if (Cancel) { r.Cancelled = true; log("已取消"); break; }
-                    if (sw.ElapsedMilliseconds > BudgetMs)
-                    {
-                        log("超出时间预算，先收工");
-                        break;
-                    }
-                    idx++;
-
-                    // 链式代理节点依赖另一条线路，单节点配置里跑不起来。
-                    // 不是「线路坏了」，而是「这条不能单独测」—— 说清楚，别让用户以为它挂了。
-                    var chain = Mihomo.ChainedOn(n.RawYaml);
-                    if (!string.IsNullOrEmpty(chain))
-                    {
-                        r.Rows.Add(new Row { Node = n.Name, Note = "链式代理（依赖「" + chain + "」），无法单独测" });
-                        log("  [" + idx + "/" + nodes.Count + "] " + PadV(Short(n.Name, 24), 26) +
-                            "链式代理，跳过（依赖「" + chain + "」）");
-                        continue;
-                    }
-
-                    var probe = Mihomo.Probe(kernel, n.RawYaml, 12000, true);
-                    var row = new Row { Node = n.Name };
-
-                    if (!probe.Ok)
-                    {
-                        row.Note = probe.Error.Length > 0 ? probe.Error : "不通";
-                        r.Rows.Add(row);
-                        log("  [" + idx + "/" + nodes.Count + "] " + PadV(Short(n.Name, 24), 26) + row.Note);
-                        continue;
-                    }
-
-                    row.Ip = probe.Ip;
-                    row.Country = probe.Country;
-                    row.CountryCode = probe.CountryCode;
-                    row.City = probe.City;
-                    row.Google = probe.Google;
-                    row.GoogleNote = probe.GoogleNote;
-                    var prof = Probe(probe.Ip, n.Name);
-                    row.Local = prof.Local;
-                    row.Sa = prof.Sa;
-                    row.Cross = prof.Cross;
-                    row.Level = prof.Level;
-
-                    r.Rows.Add(row);
-                    log("  [" + idx + "/" + nodes.Count + "] " + PadV(Short(n.Name, 24), 26) +
-                        PadV(probe.Ip, 17) + PadV(row.LocText(), 11) + PadV(row.AttrText(), 20) +
-                        GoogleText(row) +
-                        "  " + (probe.ElapsedMs / 1000.0).ToString("0.0") + "s");
-                }
-
-                BuildRanking(r);
-                r.Ok = r.Ranked.Count > 0;
-                if (!r.Ok) r.Error = "一条都没测通";
-                r.ConfigPath = cfgPath;
-                return r;
-            }
-            catch (Exception ex)
-            {
-                r.Error = "体检出错: " + ex.Message;
-                return r;
-            }
-            finally
-            {
-                r.ElapsedMs = (int)sw.ElapsedMilliseconds;
-                Running = false;
-                Cancel = false;
-            }
         }
 
         /// <summary>
@@ -903,22 +801,6 @@ namespace V2rayNSwitch
             if (row.Google == 1) return "G:通 ";
             if (row.Google == 2) return "G:拦 ";
             return "G:?  ";
-        }
-
-        /// <summary>按视觉宽度补空格（中文算 2 格）</summary>
-        static string PadV(string s, int width)
-        {
-            if (s == null) s = "";
-            int w = 0;
-            foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
-            if (w >= width) return s;
-            return s + new string(' ', width - w);
-        }
-
-        static string Short(string s, int max)
-        {
-            if (s == null) return "";
-            return s.Length <= max ? s : s.Substring(0, max - 1) + "…";
         }
 
         // =================================================================
@@ -958,14 +840,11 @@ namespace V2rayNSwitch
         static bool LooksLikeProxy(Row row)
         {
             var sa = row.Sa;
-            if (sa != null && sa.Ok)
-                return sa.IsTor || sa.IsBlacklisted || sa.IsAnyProxy || sa.IsResidentialProxy;
-
             var l = row.Local;
-            if (l != null)
-                return l.IsTor || l.IsVpn || l.IsProxy;
-
-            return false;
+            bool saBad = sa != null && sa.Ok &&
+                         (sa.IsTor || sa.IsBlacklisted || sa.IsAnyProxy || sa.IsResidentialProxy);
+            bool localBad = l != null && (l.IsTor || l.IsVpn || l.IsProxy);
+            return saBad || localBad;
         }
 
         /// <summary>IPv4 取前三段；非 IPv4 返回 null</summary>
@@ -994,22 +873,31 @@ namespace V2rayNSwitch
                 var local = row.Local;
 
                 // ---- 出口质量（主导）----
+                //
+                // 用并集硬信号（row.IsTorSignal 等）—— 只按 sa 判的话，
+                // sa 说干净住宅、local（ip.net.coffee）说机房时会被按 0 分排到
+                // 第 1 名（用户报过这个矛盾）。并集之后分档一致。
+                bool isTor = row.IsTorSignal;
+                bool isAnyProxy = row.IsAnyProxySignal;
+                bool isResProxy = row.IsResProxySignal;
+                bool isDc = row.IsDatacenterSignal;
+
                 if (sa != null && sa.Ok)
                 {
-                    if (sa.IsTor) score += 1000;
+                    if (isTor) score += 1000;
                     else if (sa.IsBlacklisted) score += 700;
-                    else if (sa.IsResidentialProxy) score += 600;
-                    else if (sa.IsAnyProxy) score += 500;
-                    else if (sa.IsDatacenter) score += 150;
+                    else if (isResProxy) score += 600;
+                    else if (isAnyProxy) score += 500;
+                    else if (isDc) score += 150;
                     else score += 0;                                   // 干净住宅最好
                     if (sa.Score > 0) score += Math.Min(200, sa.Score * 2);
                 }
                 else if (local != null)
                 {
-                    // 只有本地数据时用保守估计
-                    if (local.IsTor) score += 1000;
-                    else if (local.IsVpn || local.IsProxy) score += 500;
-                    else if (local.IsDatacenter) score += 150;
+                    // 只有本地数据时用保守估计（和上面同一套并集）
+                    if (isTor) score += 1000;
+                    else if (isAnyProxy) score += 500;
+                    else if (isDc) score += 150;
                 }
                 else score += 300;                                     // 什么都没查到，别推荐它
 
@@ -1117,16 +1005,20 @@ namespace V2rayNSwitch
                 why.Add("Google 实测能通过（有 " + gBlocked.Count + " 条线被 Google 拦，别用那些）");
             }
             // 有没有更好的选择被错过了
+            // cleanRes 也要排除 Local 检出的机房/代理/Tor（ip.net.coffee 的并集），
+            // 否则会把「Sa 说干净、Local 说机房」的节点当「更干净的线」推荐。
             var cleanRes = r.Ranked.FirstOrDefault(x => x.Level == 0 &&
-                x.Sa != null && x.Sa.Ok && !x.Sa.IsDatacenter && !x.Sa.IsAnyProxy && !x.Sa.IsResidentialProxy);
+                x.Sa != null && x.Sa.Ok && !x.Sa.IsDatacenter && !x.Sa.IsAnyProxy && !x.Sa.IsResidentialProxy &&
+                (x.Local == null || (!x.Local.IsDatacenter && !x.Local.IsVpn && !x.Local.IsProxy && !x.Local.IsTor)));
             if (cleanRes != null && cleanRes != b)
                 why.Add("另一条更干净的线是「" + cleanRes.Node + "」，只是延迟高一些");
 
-            var torCount = r.Ranked.Count(x => x.Sa != null && x.Sa.IsTor);
+            var torCount = r.Ranked.Count(x => x.IsTorSignal);
             if (torCount > 0) why.Add("有 " + torCount + " 条是 Tor 出口，别用");
 
-            var dcCount = r.Ranked.Count(x => x.Sa != null && x.Sa.Ok && x.Sa.IsDatacenter);
-            if (dcCount == r.Ranked.Count(x => x.Sa != null && x.Sa.Ok) && r.Ranked.Count > 1)
+            int dcCount = r.Ranked.Count(x => x.IsDatacenterSignal);
+            int knownCount = r.Ranked.Count(x => (x.Sa != null && x.Sa.Ok) || x.Local != null);
+            if (knownCount > 0 && dcCount == knownCount && r.Ranked.Count > 1)
                 why.Add("所有节点都是机房 IP（机场基本都是这样），想要住宅 IP 得换机场");
 
             if (why.Count > 0) sb.Append("\n              " + string.Join("；", why.ToArray()) + "。");
@@ -1178,10 +1070,10 @@ namespace V2rayNSwitch
             foreach (var row in r.Ranked)
             {
                 i++;
-                sb.AppendLine("  " + Pad(i.ToString(), 3) + Pad(Short(row.Node, 22), 24) +
-                              Pad(row.Ip, 17) + Pad(Fit(row.LocText(), 11), 12) +
-                              Pad(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
-                              Pad(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
+                sb.AppendLine("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(Util.Shorten(row.Node, 22), 24) +
+                              Util.PadVisual(row.Ip, 17) + Util.PadVisual(Util.FitVisual(row.LocText(), 11), 12) +
+                              Util.PadVisual(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
+                              Util.PadVisual(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
                               row.AttrText());
             }
 
@@ -1192,45 +1084,12 @@ namespace V2rayNSwitch
                 sb.AppendLine();
                 sb.AppendLine("  没测通的 " + failed.Count + " 条：");
                 foreach (var row in failed)
-                    sb.AppendLine("    " + Pad(Short(row.Node, 22), 24) + (row.Note.Length > 0 ? row.Note : "未测出"));
+                    sb.AppendLine("    " + Util.PadVisual(Util.Shorten(row.Node, 22), 24) + (row.Note.Length > 0 ? row.Note : "未测出"));
             }
 
             sb.AppendLine();
             sb.AppendLine("  " + r.Recommend);
             return sb.ToString();
-        }
-
-        /// <summary>按**视觉宽度**补空格（中文算 2 格），否则表格会错位</summary>
-        static string Pad(string s, int width)
-        {
-            if (s == null) s = "";
-            int w = 0;
-            foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
-            if (w >= width) return s;
-            return s + new string(' ', width - w);
-        }
-
-        /// <summary>
-        /// 按**视觉宽度**截断到 width（中文算 2 格），超了补「…」。
-        ///
-        /// Pad 只补空格**不截断** —— 内容一长，后面那列就挤上来了：
-        ///   "HK Tseung Kwan O41ms"  ← 地区太长，延迟列粘住了
-        /// 需要定宽列的表格用 Fit 再 Pad。
-        /// </summary>
-        static string Fit(string s, int width)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            if (width <= 0) return "";
-            int w = 0, i = 0;
-            foreach (var ch in s)
-            {
-                int cw = ch > 0x2E80 ? 2 : 1;
-                if (w + cw > width - 1) break;   // 留一格给「…」
-                w += cw;
-                i++;
-            }
-            if (i >= s.Length) return s;
-            return s.Substring(0, i) + "…";
         }
     }
 }

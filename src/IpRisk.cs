@@ -45,6 +45,18 @@ namespace V2rayNSwitch
             public string Ip = "";
             public string Asn = "";
             public string AsOrg = "";
+            /// <summary>
+            /// ASN 短名（asname）—— 如 ATT-INTERNET4 / GOOGLE / RAINBOWIDC-AS-AP。
+            /// ip-api 的 `asname` 字段 / ip.net.coffee 的 `asname`。
+            /// 用户问的「ASN归属 ATT-INTERNET4」就是这个。
+            /// </summary>
+            public string AsName = "";
+            /// <summary>ip.net.coffee 的 asn_kind：backbone / mixed / hosting</summary>
+            public string AsnKind = "";
+            /// <summary>ip.net.coffee 的 company_type：isp / hosting / ...</summary>
+            public string CompanyType = "";
+            /// <summary>ip.net.coffee 的 trust_score（0..100），-1 = 未知</summary>
+            public int TrustScore = -1;
             public string Isp = "";
             public string Country = "";
             public string CountryCode = "";
@@ -198,6 +210,168 @@ namespace V2rayNSwitch
                 if (IsDatacenter) return "中风险：机房 IP，Claude/ChatGPT 风控较严，住宅 IP 通过率更高";
                 if (IsResidential) return "低风险：住宅 IP，通常能正常通过";
                 return "未知：数据源未给出足够信息，但本地规则也没命中";
+            }
+
+            // -------------------------------------------------------------
+            // ASN 归属（asname）中文解释 + 家宽真伪判定
+            // -------------------------------------------------------------
+
+            /// <summary>
+            /// asname（ASN 短名）的中文解释 —— 也就是 ip.net.coffee 页面上
+            /// 「ASN归属 ATT-INTERNET4」那一栏。asname 是 BGP 里这个 AS 的
+            /// 短代号，比 asOrganization（公司全名）更能看出它干什么。
+            /// </summary>
+            public string AsnNameExplain()
+            {
+                if (string.IsNullOrEmpty(AsName)) return "";
+                var n = AsName.ToUpperInvariant();
+                if (n.StartsWith("ATT-INTERNET")) return "AT&T 家庭宽带（消费级互联网，AS7018）";
+                if (n == "GOOGLE" || n.StartsWith("GOOGLE-")) return "Google 自有网络";
+                if (n.StartsWith("AMAZON")) return "亚马逊 AWS 机房";
+                if (n.StartsWith("CLOUDFLARE")) return "Cloudflare";
+                if (n.StartsWith("MICROSOFT") || n.StartsWith("MSN-AS")) return "微软 Azure";
+                if (n.StartsWith("CHINANET")) return "中国电信";
+                if (n.StartsWith("CHINA169") || n.StartsWith("UNICOM")) return "中国联通";
+                if (n.StartsWith("CMNET")) return "中国移动";
+                if (n.Contains("IDC")) return "IDC 机房商";
+                if (n.Contains("HOST") || n.Contains("SERVER") || n.Contains("CLOUD")) return "机房 / 云服务商";
+                return "";
+            }
+
+            /// <summary>两个组织名是不是同一家（按有效词重叠判断，忽略 LLC/Inc 之类水词）</summary>
+            static bool SameOrg(string a, string b)
+            {
+                if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+                var toksA = OrgTokens(a);
+                var toksB = OrgTokens(b);
+                foreach (var t in toksA)
+                    if (toksB.Contains(t)) return true;
+                return false;
+            }
+
+            static readonly HashSet<string> OrgStop = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "llc", "inc", "ltd", "co", "corp", "corporation", "company", "the", "and", "of",
+                "internet", "services", "service", "enterprises", "enterprise", "network",
+                "networks", "group", "holdings", "communications", "communication", "tech",
+                "technology", "technologies", "limited", "as", "ap", "north", "america"
+            };
+
+            static HashSet<string> OrgTokens(string s)
+            {
+                var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var cur = new StringBuilder();
+                foreach (var ch in s)
+                {
+                    if (char.IsLetterOrDigit(ch)) cur.Append(char.ToLowerInvariant(ch));
+                    else if (cur.Length > 0) { FlushOrgTok(set, cur); }
+                }
+                if (cur.Length > 0) FlushOrgTok(set, cur);
+                return set;
+            }
+
+            static void FlushOrgTok(HashSet<string> set, StringBuilder cur)
+            {
+                var t = cur.ToString();
+                cur.Length = 0;
+                if (t.Length < 2) return;
+                if (OrgStop.Contains(t)) return;
+                set.Add(t);
+            }
+
+            /// <summary>rDNS 里像家用宽带的关键词（AT&T 的 lightspeed/sbcglobal 也算）</summary>
+            static readonly string[] HomeRdnsHints =
+            {
+                "lightspeed", "sbcglobal", "pppoe", "dynamic", "dialup", "broadband",
+                "adsl", "dsl", "fios", "hsd", "cable", "res.", "res-", "home"
+            };
+
+            /// <summary>
+            /// 「伪家宽嫌疑」清单 —— 一条都没有 = 没发现矛盾。
+            ///
+            /// **伪家宽**（也叫双 ISP / 租用运营商段）：IP 其实是机房/商宽，
+            /// 但挂在运营商 ASN 下装成住宅。典型特征：
+            ///   · company_type 不是 isp（是 hosting / business）
+            ///   · asn_kind == hosting
+            ///   · ASN 组织名 和 ISP 名 是两家公司（双 ISP 的「双」）
+            ///   · rDNS 没有、或有 hosting/static 之类不像家用的词
+            ///   · 同一 /24 被认为有代理/机房特征
+            /// 只要凑够 2 条就算「疑似」—— 这是启发式，不是铁证。
+            /// </summary>
+            public List<string> FakeResidentialReasons()
+            {
+                var rs = new List<string>();
+                if (!IsResidential || IsDatacenter || IsVpn || IsProxy || IsTor) return rs;
+
+                if (!string.IsNullOrEmpty(CompanyType) &&
+                    !string.Equals(CompanyType, "isp", StringComparison.OrdinalIgnoreCase))
+                    rs.Add("company_type=" + CompanyType);
+
+                if (!string.IsNullOrEmpty(AsnKind) &&
+                    string.Equals(AsnKind, "hosting", StringComparison.OrdinalIgnoreCase))
+                    rs.Add("asn_kind=hosting");
+
+                if (!string.IsNullOrEmpty(AsOrg) && !string.IsNullOrEmpty(Isp) && !SameOrg(AsOrg, Isp))
+                    rs.Add("ASN 组织名(" + AsOrg + ") 与 ISP(" + Isp + ") 不是同一家 —— 双 ISP 嫌疑");
+
+                var rd = (Rdns ?? "").ToLowerInvariant();
+                bool homeRdns = false;
+                foreach (var h in HomeRdnsHints)
+                    if (rd.Contains(h)) { homeRdns = true; break; }
+                if (!homeRdns && rd.Length > 0 && (rd.Contains("static") || rd.Contains("host")))
+                    rs.Add("rDNS 像商业/机房命名（" + Rdns + "）");
+                if (string.IsNullOrEmpty(Rdns) && !string.IsNullOrEmpty(AsName))
+                    rs.Add("没有 rDNS（家用宽带一般有运营商 PTR）");
+
+                return rs;
+            }
+
+            /// <summary>「疑似伪家宽」= 嫌疑清单 ≥ 2 条</summary>
+            public bool LooksLikeFakeResidential()
+            {
+                return FakeResidentialReasons().Count >= 2;
+            }
+
+            /// <summary>支撑「真家宽」的正向信号（有就列出来，没帮上忙的就不列）</summary>
+            public List<string> ResidentialGoodSignals()
+            {
+                var gs = new List<string>();
+                if (!IsResidential || IsDatacenter || IsVpn || IsProxy || IsTor) return gs;
+
+                if (string.Equals(CompanyType, "isp", StringComparison.OrdinalIgnoreCase))
+                    gs.Add("company_type=isp");
+                if (string.Equals(AsnKind, "backbone", StringComparison.OrdinalIgnoreCase))
+                    gs.Add("asn_kind=backbone（骨干运营商）");
+                else if (string.Equals(AsnKind, "mixed", StringComparison.OrdinalIgnoreCase))
+                    gs.Add("asn_kind=mixed");
+                if (TrustScore >= 80)
+                    gs.Add("信任分 " + TrustScore + "/100");
+                var rd = (Rdns ?? "").ToLowerInvariant();
+                foreach (var h in HomeRdnsHints)
+                    if (rd.Contains(h)) { gs.Add("rDNS 含家用宽带关键词（" + h + "）"); break; }
+                if (!string.IsNullOrEmpty(AsOrg) && !string.IsNullOrEmpty(Isp) && SameOrg(AsOrg, Isp))
+                    gs.Add("ASN 组织名与 ISP 一致");
+                return gs;
+            }
+
+            /// <summary>一句话「真家宽 / 疑似伪家宽 / 机房」，给界面用</summary>
+            public string ResidentialVerdict()
+            {
+                if (IsPrivate) return "";
+                if (IsTor) return "Tor 出口（非家宽）";
+                if (IsDatacenter) return "机房 IP（不是家宽）";
+                if (IsVpn || IsProxy) return "VPN/代理出口（不是家宽）";
+                if (!IsResidential) return "未知（数据源没给出住宅/机房结论）";
+
+                var bad = FakeResidentialReasons();
+                if (bad.Count >= 2)
+                    return "⚠ 疑似伪家宽：" + string.Join("；", bad.ToArray());
+
+                var good = ResidentialGoodSignals();
+                if (good.Count > 0)
+                    return "真家宽（证据面）：" + string.Join("；", good.ToArray());
+
+                return "住宅（证据不足：没有 company_type/asn_kind/rDNS 佐证）";
             }
         }
 
@@ -450,6 +624,10 @@ namespace V2rayNSwitch
                 p.Timezone = winner.Timezone;
                 p.Asn = winner.Asn;
                 p.AsOrg = winner.AsOrg;
+                p.AsName = winner.AsName;
+                p.AsnKind = winner.AsnKind;
+                p.CompanyType = winner.CompanyType;
+                p.TrustScore = winner.TrustScore;
                 p.Isp = winner.Isp;
                 p.Rdns = winner.Rdns;
                 p.Source = winner.Source;
@@ -475,6 +653,14 @@ namespace V2rayNSwitch
                 if (r.IsProxy) p.IsProxy = true;
                 if (r.IsTor) p.IsTor = true;
                 if (r.IsMobile) p.IsMobile = true;
+            }
+            // asname / asn_kind / company_type / trust_score 也取并集（winner 可能没有这些字段）
+            foreach (var r in valid)
+            {
+                if (string.IsNullOrEmpty(p.AsName) && !string.IsNullOrEmpty(r.AsName)) p.AsName = r.AsName;
+                if (string.IsNullOrEmpty(p.AsnKind) && !string.IsNullOrEmpty(r.AsnKind)) p.AsnKind = r.AsnKind;
+                if (string.IsNullOrEmpty(p.CompanyType) && !string.IsNullOrEmpty(r.CompanyType)) p.CompanyType = r.CompanyType;
+                if (p.TrustScore < 0 && r.TrustScore >= 0) p.TrustScore = r.TrustScore;
             }
             // IsResidential 只在**没有任何「危险」判定**时才成立
             // （ipwho / ipinfo 不返回这些字段，它们那默认 false 不代表「住宅」）
@@ -569,7 +755,7 @@ namespace V2rayNSwitch
         static Profile FromIpApi(string ip)
         {
             var url = "http://ip-api.com/json/" + ip +
-                      "?fields=status,country,countryCode,regionName,city,timezone,isp,org,as,reverse,mobile,proxy,hosting";
+                      "?fields=status,country,countryCode,regionName,city,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting";
             var json = Core.HttpGet(url, 8000);
             if (string.IsNullOrEmpty(json)) return null;
 
@@ -592,6 +778,8 @@ namespace V2rayNSwitch
                 var m = Regex.Match(asField, "^(AS\\d+)");
                 if (m.Success) p.Asn = m.Groups[1].Value;
             }
+            // 短名（asname）—— ip-api 有这个字段，用户问的「ASN归属 ATT-INTERNET4」就是它
+            p.AsName = Util.JsonField(json, "asname") ?? "";
 
             p.IsMobile = Util.JsonBool(json, "mobile");
             p.IsProxy = Util.JsonBool(json, "proxy");
@@ -694,6 +882,15 @@ namespace V2rayNSwitch
             p.City = Util.JsonField(json, "city");
             p.Isp = Util.JsonField(json, "isp");
             p.AsOrg = Util.JsonField(json, "company_name");
+            p.AsName = Util.JsonField(json, "asname") ?? "";
+            p.AsnKind = Util.JsonField(json, "asn_kind") ?? "";
+            p.CompanyType = Util.JsonField(json, "company_type") ?? "";
+            var ts = Util.JsonField(json, "trust_score");
+            if (!string.IsNullOrEmpty(ts))
+            {
+                int tv;
+                if (int.TryParse(ts, out tv)) p.TrustScore = tv;
+            }
 
             var asn = Util.JsonField(json, "asn");
             if (!string.IsNullOrEmpty(asn) && asn != "null")
@@ -837,6 +1034,14 @@ namespace V2rayNSwitch
 
             if (!string.IsNullOrEmpty(p.Asn))
                 sb.AppendLine("  ASN       " + p.Asn + (string.IsNullOrEmpty(p.AsOrg) ? "" : "  " + p.AsOrg));
+            if (!string.IsNullOrEmpty(p.AsName))
+            {
+                var exp = p.AsnNameExplain();
+                sb.AppendLine("  ASN归属   " + p.AsName + (string.IsNullOrEmpty(exp) ? "" : "  —— " + exp));
+            }
+            var verdict = p.ResidentialVerdict();
+            if (!string.IsNullOrEmpty(verdict))
+                sb.AppendLine("  家宽判定  " + verdict);
             if (!string.IsNullOrEmpty(p.Isp) && p.Isp != p.AsOrg)
                 sb.AppendLine("  ISP       " + p.Isp);
             if (!string.IsNullOrEmpty(p.Rdns))

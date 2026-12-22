@@ -145,6 +145,8 @@ if (-not (Test-Path $iconPath)) {
 # ---------------------------------------------------------------------------
 $ver = '1.0.12.0'
 $asmInfo = Join-Path $env:TEMP ('v2raynswitch-asm-' + [guid]::NewGuid().ToString('N') + '.cs')
+
+try {
 @"
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -224,9 +226,11 @@ if (-not (Test-Path $exe)) {
 $info = Get-Item $exe
 Write-Host ('  [OK] 编译成功  ' + [math]::Round($info.Length / 1KB, 1) + ' KB  ' + $sw.ElapsedMilliseconds + ' ms') -ForegroundColor Green
 Write-Host ('       输出: ' + $exe) -ForegroundColor DarkGray
-
-# 清理临时程序集信息文件
-if (Test-Path $asmInfo) { Remove-Item $asmInfo -Force -ErrorAction SilentlyContinue }
+}
+finally {
+  # 无论编译成败都清理临时程序集信息文件（原来只在成功分支删 → 编译失败会泄漏到 %TEMP%）
+  if (Test-Path $asmInfo) { Remove-Item $asmInfo -Force -ErrorAction SilentlyContinue }
+}
 
 Write-Host ''
 Write-Host '==============================================================' -ForegroundColor White

@@ -126,21 +126,12 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
             }
             catch { }
 
+            // 只等这一个进程退出（taskkill /T 已经带了整棵树）。
+            //
+            // 原来在这里 GetProcessesByName("chrome") 轮询 —— 只要用户开着
+            // 日常 Chrome，那个列表永远非空，每次都白等 15×200ms = 3 秒。
+            try { proc.WaitForExit(3000); } catch { }
             try { proc.Dispose(); } catch { }
-
-            // 等 Chrome 的进程真正消失
-            for (int i = 0; i < 15; i++)
-            {
-                try
-                {
-                    var left = Process.GetProcessesByName("chrome");
-                    var n = left.Length;
-                    foreach (var p in left) { try { p.Dispose(); } catch { } }
-                    if (n == 0) return;
-                }
-                catch { }
-                Thread.Sleep(200);
-            }
         }
 
         /// <summary>删目录，带重试（Windows 文件句柄释放有延迟）</summary>
@@ -211,8 +202,10 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
             {
                 CreateNoWindow = true,
                 UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
+                // 不要重定向 stdout/stderr —— 本函数从不读取它们，
+                // Chrome 日志超过 4KB 管道缓冲会挂死（死锁）。
+                RedirectStandardOutput = false,
+                RedirectStandardError = false,
                 Arguments =
                     "--headless=new --disable-gpu --no-sandbox " +
                     "--remote-debugging-port=" + port + " " +
@@ -240,6 +233,48 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
             return null;
         }
 
+        /// <summary>
+        /// 收一条完整的 WebSocket 消息（可能是分片帧）。
+        /// 单帧超时 2000ms，总字节上限 1MB 防异常。
+        /// 返回 null = 超时/失败/断连/Close —— **返回 null 后 ws 已被 Abort**，
+        /// 调用方不得再对同一个 ws 调 ReceiveAsync（会 InvalidOperationException）。
+        /// </summary>
+        static string ReceiveFullMessage(ClientWebSocket ws, byte[] buf, int timeoutMs)
+        {
+            using (var ms = new MemoryStream())
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    int remain = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (remain < 50) remain = 50;
+                    var cts = new CancellationTokenSource();
+                    cts.CancelAfter(remain);
+                    var task = ws.ReceiveAsync(new ArraySegment<byte>(buf), cts.Token);
+                    bool done;
+                    try { done = task.Wait(remain); }
+                    catch { done = false; }
+                    if (!done || task.IsFaulted || task.IsCanceled)
+                    {
+                        // 超时 / 失败：Abort 掉 ws，确保底层 ReceiveAsync 不会
+                        // 和下一次调用并发（同一 ClientWebSocket 并发 ReceiveAsync
+                        // 会抛 InvalidOperationException）。
+                        try { ws.Abort(); } catch { }
+                        try { cts.Dispose(); } catch { }
+                        return null;
+                    }
+                    var r = task.Result;
+                    try { cts.Dispose(); } catch { }
+                    if (r.MessageType == WebSocketMessageType.Close) return null;
+                    ms.Write(buf, 0, r.Count);
+                    if (ms.Length > 1024 * 1024) return null;   // 1MB 上限
+                    if (r.EndOfMessage)
+                        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                }
+                return null;
+            }
+        }
+
         static string ReadTitle(string wsUrl, int seconds)
         {
             using (var ws = new ClientWebSocket())
@@ -250,17 +285,18 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
                 int msgId = 0;
                 Func<string, string, string> cdp = (method, prms) =>
                 {
+                    if (ws.State != WebSocketState.Open) return null;
                     var id = ++msgId;
                     var req = "{\"id\":" + id + ",\"method\":\"" + method + "\",\"params\":" + prms + "}";
                     var bytes = Encoding.UTF8.GetBytes(req);
-                    ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct).Wait(5000);
+                    try { ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct).Wait(5000); }
+                    catch { return null; }
 
                     var buf = new byte[65536];
                     for (int i = 0; i < 12; i++)
                     {
-                        var task = ws.ReceiveAsync(new ArraySegment<byte>(buf), ct);
-                        if (!task.Wait(2000)) continue;
-                        var txt = Encoding.UTF8.GetString(buf, 0, task.Result.Count);
+                        var txt = ReceiveFullMessage(ws, buf, 2000);
+                        if (txt == null) return null;   // 超时/断连/Close —— 不能重入 ReceiveAsync
                         if (txt.Contains("\"id\":" + id)) return txt;
                     }
                     return null;
@@ -271,6 +307,7 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
                 var deadline = DateTime.Now.AddSeconds(seconds);
                 while (DateTime.Now < deadline)
                 {
+                    if (ws.State != WebSocketState.Open) break;   // 已 Abort → 别再发请求
                     var resp = cdp("Runtime.evaluate",
                         "{\"expression\":\"document.title\",\"returnByValue\":true}");
                     if (!string.IsNullOrEmpty(resp))
@@ -297,6 +334,7 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
             var local = new List<string>();
             var mdns = new List<string>();
             var pub = new List<string>();
+            var pubBare = new List<string>();   // 比对用，输出用打码后的 pub
             var seen = new HashSet<string>();
 
             for (int i = 1; i < parts.Length; i++)
@@ -311,7 +349,14 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
                 else if (Regex.IsMatch(addr, @"^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|127\.)"))
                     local.Add(addr);
                 else if (Regex.IsMatch(addr, @"^\d+\.\d+\.\d+\.\d+$"))
-                    pub.Add(addr + " (" + typ + ")");
+                {
+                    // 泄露比对继续用明文；输出**一律打码**（不跟随 HideExitIp 设置）——
+                    // 这是泄漏报告：把泄漏出来的公网 IP 明文写进日志/结果文件，
+                    // 等于把「本来想保护的东西」又贴出来一次。用户想看真实出口
+                    // 可以去 --ip-risk / 界面，这里永远只显示打码后的前两段。
+                    pubBare.Add(addr);
+                    pub.Add(Util.MaskIp(addr) + " (" + typ + ")");
+                }
             }
 
             var sb = new StringBuilder();
@@ -322,7 +367,7 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
 
             var proxyIp = Core.QueryIpOnly();
             if (!string.IsNullOrEmpty(proxyIp))
-                sb.AppendLine("  代理出口: " + Core.MaskIp(proxyIp));
+                sb.AppendLine("  代理出口: " + Util.MaskIp(proxyIp));
 
             if (parts.Length <= 1 && pub.Count == 0)
                 sb.AppendLine("  [OK] 没有暴露任何公网地址 —— WebRTC 已被策略限制");
@@ -331,10 +376,8 @@ setTimeout(function () { finish('TIMEOUT'); }, 10000);
             else if (pub.Count > 0)
             {
                 var leak = false;
-                foreach (var p in pub)
+                foreach (var bare in pubBare)
                 {
-                    var seg = p.Split(' ');
-                    var bare = seg.Length > 0 ? seg[0] : p;
                     if (!string.IsNullOrEmpty(proxyIp) && bare != proxyIp) leak = true;
                 }
                 sb.AppendLine(leak

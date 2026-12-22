@@ -1460,6 +1460,15 @@ namespace V2rayNSwitch
                 Log("  属性      " + prof.Summary(), attrColor);
                 if (!string.IsNullOrEmpty(prof.Asn))
                     Log("  ASN       " + prof.Asn + (string.IsNullOrEmpty(prof.AsOrg) ? "" : "  " + prof.AsOrg), Skin.Cur.TextSecondary);
+                if (!string.IsNullOrEmpty(prof.AsName))
+                {
+                    var exp = prof.AsnNameExplain();
+                    Log("  ASN归属   " + prof.AsName + (string.IsNullOrEmpty(exp) ? "" : "  —— " + exp), Skin.Cur.TextSecondary);
+                }
+                var verdict = prof.ResidentialVerdict();
+                if (!string.IsNullOrEmpty(verdict))
+                    Log("  家宽判定  " + verdict,
+                        verdict.StartsWith("⚠") ? Skin.Cur.Warning : Skin.Cur.TextSecondary);
                 if (!string.IsNullOrEmpty(prof.Isp) && prof.Isp != prof.AsOrg)
                     Log("  ISP       " + prof.Isp, Skin.Cur.TextSecondary);
                 if (!string.IsNullOrEmpty(prof.Rdns))
@@ -1600,11 +1609,10 @@ namespace V2rayNSwitch
             if (NodeScan.Running) { LogWarn("已经有一轮体检在跑"); return; }
 
             var ok = MessageBox.Show(this,
-                "会用 config.yaml 里每条节点的凭据逐条实测它们的真实出口 IP，" +
-                "再查风险画像，最后告诉你哪条最适合登录 Claude / Gemini。\n\n" +
-                "· 不修改、不重启你正在用的 v2rayN，一条配置都不动\n" +
-                "· 每条节点单独起一个临时内核测，测完就关\n" +
-                "· 约 2 分钟，期间你的网络可以照常用\n\n继续吗？",
+                "通过 v2rayN 本地控制接口逐条切节点实测出口 IP 与风险画像，" +
+                "最后自动切回原节点；不修改任何配置文件、不重启 v2rayN。\n\n" +
+                "· 会临时切换你正在用的节点，测完自动切回原节点\n" +
+                "· 视节点数约需数分钟（144 条优化后约 3~5 分钟），途中可随时点「取消」\n\n继续吗？",
                 "节点体检", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (ok != DialogResult.OK) return;
 
@@ -1623,19 +1631,8 @@ namespace V2rayNSwitch
                     //
                     // 所以走**控制接口**这条路：v2rayN 的 velocore 一直开着
                     // api-listen，**换节点**用 PUT /proxies/proxy。
-                    //
-                    // 旧项目（Clash Plus）那边接口默认关着，所以它的主路径
-                    // 是 RunFromConfig（读 config.yaml 另起一个内核实测）。
-                    // 在 v2rayN 下那个路径拿不到节点（读不到节点列表），
-                    // 必须走 Run()。
                     var api = NodeScan.Run(m => Log("  " + m, Skin.Cur.TextSecondary));
-                    if (api.Ok) return api;
-
-                    // 接口不可用时才回退到「读配置文件」那条（只在有 Clash 风格
-                    // yaml 时才有意义，v2rayN 下基本不会成功，但留着不亏）
-                    Log("  （控制接口路径失败：" + api.Error + " → 回退读取配置文件）",
-                        Skin.Cur.Warning);
-                    return NodeScan.RunFromConfig(m => Log("  " + m, Skin.Cur.TextSecondary));
+                    return api;
                 });
 
                 Log("", Skin.Cur.TextMuted);
@@ -1645,7 +1642,7 @@ namespace V2rayNSwitch
                     return;
                 }
 
-                Log("  " + PadV("#", 3) + PadV("节点", 26) + PadV("出口 IP", 17) + PadV("地区", 12) + "出口属性",
+                Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("节点", 26) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 12) + "出口属性",
                     Skin.Cur.TextMuted);
                 Log("  " + new string('-', 78), Skin.Cur.Bg4);
                 int i = 0;
@@ -1654,8 +1651,8 @@ namespace V2rayNSwitch
                     i++;
                     var color = row.Level >= 2 ? Skin.Cur.Danger
                         : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-                    Log("  " + PadV(i.ToString(), 3) + PadV(row.Node, 26) + PadV(row.Ip, 17) +
-                        PadV(row.LocText(), 12) + row.AttrText(), color);
+                    Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 26) + Util.PadVisual(row.Ip, 17) +
+                        Util.PadVisual(row.LocText(), 12) + row.AttrText(), color);
                 }
 
                 var failed = result.Rows.Where(x => !x.Ok).ToList();
@@ -1664,7 +1661,7 @@ namespace V2rayNSwitch
                     Log("", Skin.Cur.TextMuted);
                     Log("  没测通的 " + failed.Count + " 条：", Skin.Cur.TextMuted);
                     foreach (var row in failed)
-                        Log("    " + PadV(row.Node, 26) + row.Note, Skin.Cur.TextMuted);
+                        Log("    " + Util.PadVisual(row.Node, 26) + row.Note, Skin.Cur.TextMuted);
                 }
 
                 Log("", Skin.Cur.TextMuted);
@@ -1772,7 +1769,7 @@ namespace V2rayNSwitch
             var result = NodeScan.FromRows(_recRows);
 
             int i = 0;
-            Log("  " + PadV("#", 3) + PadV("记录", 8) + PadV("出口 IP", 17) + PadV("地区", 11) + "出口属性",
+            Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("记录", 8) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 11) + "出口属性",
                 Skin.Cur.TextMuted);
             Log("  " + new string('-', 70), Skin.Cur.Bg4);
             foreach (var row in result.Ranked)
@@ -1780,8 +1777,8 @@ namespace V2rayNSwitch
                 i++;
                 var color = row.Level >= 2 ? Skin.Cur.Danger
                     : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-                Log("  " + PadV(i.ToString(), 3) + PadV(row.Node, 8) + PadV(row.Ip, 17) +
-                    PadV(row.LocText(), 11) + row.AttrText(), color);
+                Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 8) + Util.PadVisual(row.Ip, 17) +
+                    Util.PadVisual(row.LocText(), 11) + row.AttrText(), color);
             }
 
             Log("", Skin.Cur.TextMuted);
@@ -1800,16 +1797,6 @@ namespace V2rayNSwitch
                 Log("  已保存体检报告（下次可直接查看）", Skin.Cur.TextMuted);
             else
                 LogWarn("  体检报告保存失败：" + saveErr);
-        }
-
-        /// <summary>按视觉宽度补空格（中文算 2 格），否则中文表格会错位</summary>
-        static string PadV(string s, int width)
-        {
-            if (s == null) s = "";
-            int w = 0;
-            foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
-            if (w >= width) return s;
-            return s + new string(' ', width - w);
         }
 
         async Task RunDnsLeakTestAsync()

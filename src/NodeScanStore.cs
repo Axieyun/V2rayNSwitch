@@ -129,7 +129,11 @@ namespace V2rayNSwitch
                 // 1) 文本报告（和终端看到的一样，人翻看用）
                 var text = "== 节点体检 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ==\r\n"
                          + NodeScan.Format(r);
-                File.WriteAllText(TxtPath(), text, new UTF8Encoding(false));
+                if (!Util.WriteFileAtomic(TxtPath(), text))
+                {
+                    error = "写文本报告失败";
+                    return false;
+                }
 
                 // 2) JSON（程序下次读）
                 var sb = new StringBuilder();
@@ -160,7 +164,11 @@ namespace V2rayNSwitch
                     sb.Append("}");
                 }
                 sb.Append("]}");
-                File.WriteAllText(JsonPath(), sb.ToString(), new UTF8Encoding(false));
+                if (!Util.WriteFileAtomic(JsonPath(), sb.ToString()))
+                {
+                    error = "写 JSON 报告失败";
+                    return false;
+                }
                 return true;
             }
             catch (Exception ex)
@@ -246,10 +254,17 @@ namespace V2rayNSwitch
 
             if (!string.IsNullOrEmpty(rep.Recommend))
             {
-                // Recommend 是一整段（含解释），只取开头的「推荐「X」」
-                var cut = rep.Recommend.IndexOf('」');
-                if (cut > 0 && cut < 60)
-                    sb.Append(" · ").Append(rep.Recommend.Substring(0, cut + 1));
+                // Recommend 是一整段（含解释），只取开头的「推荐「X」」。
+                //
+                // 节点名本身可能含「」」—— 如果直接 IndexOf('」') 会切到节点名
+                // 中间。所以先定位 "推荐「" 再找它之后第一个 '」'。
+                var start = rep.Recommend.IndexOf("推荐「", StringComparison.Ordinal);
+                if (start >= 0)
+                {
+                    var cut = rep.Recommend.IndexOf('」', start + 3);
+                    if (cut > 0 && cut < 90)
+                        sb.Append(" · ").Append(rep.Recommend.Substring(0, cut + 1));
+                }
             }
 
             if (rep.IsStale())
@@ -284,10 +299,10 @@ namespace V2rayNSwitch
                 var loc = (row.Cc + (string.IsNullOrEmpty(row.City) ? "" : " " + row.City)).Trim();
                 // 地区列留 12 格（Fit 到 11 格后 Pad 到 12 → 永远至少 1 格空隙，
                 // 否则 "HK Tseung …41ms" 会粘在一起）
-                sb.AppendLine("  " + Pad(i.ToString(), 3) + Pad(Short(row.Node, 22), 24) +
-                              Pad(row.Ip, 17) + Pad(Fit(loc, 11), 12) +
-                              Pad(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
-                              Pad(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
+                sb.AppendLine("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(Util.Shorten(row.Node, 22), 24) +
+                              Util.PadVisual(row.Ip, 17) + Util.PadVisual(Util.FitVisual(loc, 11), 12) +
+                              Util.PadVisual(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
+                              Util.PadVisual(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
                               row.Attr);
             }
 
@@ -299,67 +314,12 @@ namespace V2rayNSwitch
             return sb.ToString();
         }
 
-        static string Short(string s, int max)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            if (s.Length <= max) return s;
-            return s.Substring(0, max) + "…";
-        }
-
-        static string Pad(string s, int width)
-        {
-            if (s == null) s = "";
-            int w = 0;
-            foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
-            if (w >= width) return s;
-            return s + new string(' ', width - w);
-        }
-
-        /// <summary>
-        /// 按**视觉宽度**截断到 width（中文算 2 格），超了补「…」。
-        ///
-        /// 为什么需要：Pad(x, 11) 只补空格**不截断** —— 内容一长，
-        /// 后面的列就挤在一起（"HK Tseung Kwan O41ms"）。
-        /// 表格列要么用 Short（按字符数截），要么用 Fit（按视觉宽度截）。
-        /// </summary>
-        static string Fit(string s, int width)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            if (width <= 0) return "";
-            int w = 0, i = 0;
-            foreach (var ch in s)
-            {
-                int cw = ch > 0x2E80 ? 2 : 1;
-                if (w + cw > width - 1) break;   // 留一格给「…」
-                w += cw;
-                i++;
-            }
-            if (i >= s.Length) return s;
-            return s.Substring(0, i) + "…";
-        }
-
         /// <summary>JSON 字符串字面量（转义引号/反斜杠/控制字符）</summary>
         static string J(string s)
         {
             if (s == null) return "null";
-            var sb = new StringBuilder("\"");
-            foreach (var c in s)
-            {
-                switch (c)
-                {
-                    case '"': sb.Append("\\\""); break;
-                    case '\\': sb.Append("\\\\"); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4"));
-                        else sb.Append(c);
-                        break;
-                }
-            }
-            sb.Append("\"");
-            return sb.ToString();
+            // 统一走 Util.SerializeJson（已加锁，且处理 \u00XX 等所有控制字符）
+            return Util.SerializeJson(s) ?? "null";
         }
     }
 }

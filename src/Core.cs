@@ -834,10 +834,8 @@ namespace V2rayNSwitch
                 try
                 {
                     var json = HttpGet(src.Url, Math.Min(5000, Math.Max(1500, budgetMs)));
-                    var ser = JsonSer;
                     Dictionary<string, object> obj;
-                    try { obj = ser.Deserialize<Dictionary<string, object>>(json); }
-                    catch { errs.Add(src.Name + ": JSON 解析失败"); return; }
+                    obj = Util.ParseJson(json);          // ParseJson 内部吞异常，不会抛
                     if (obj == null) { errs.Add(src.Name + ": 空响应"); return; }
 
                     var status = GetStr(obj, "status");
@@ -982,27 +980,46 @@ namespace V2rayNSwitch
                 "https://api.ipify.org",
             };
 
-            var hit = new string[1];
-            var tasks = sources.Select(url => Task.Run(() =>
+            var hit = new Task<string>[sources.Length];
+            for (int i = 0; i < sources.Length; i++)
             {
-                if (Volatile.Read(ref hit[0]) != null) return;
-                try
+                var url = sources[i];
+                hit[i] = Task.Run(() =>
                 {
-                    var raw = HttpGet(url, Math.Min(5000, Math.Max(1500, budgetMs))).Trim();
-                    // 用 IsExitAddress 而不是 Util.IsIp ——
-                    // 纯 IPv6 环境下（Teredo / 原生 v6）要能認 v6 地址，
-                    // 但同时要排掉回环和私网：某些接口在代理异常时会返回
-                    // 127.0.0.1 或 192.168.x.x，那些不是出口。
-                    if (IsExitAddress(raw))
-                        Interlocked.CompareExchange(ref hit[0], raw, null);
-                }
-                catch { }
-            })).ToArray();
+                    try
+                    {
+                        var raw = HttpGet(url, Math.Min(5000, Math.Max(1500, budgetMs))).Trim();
+                        // 用 IsExitAddress 而不是 Util.IsIp ——
+                        // 纯 IPv6 环境下（Teredo / 原生 v6）要能認 v6 地址，
+                        // 但同时要排掉回环和私网：某些接口在代理异常时会返回
+                        // 127.0.0.1 或 192.168.x.x，那些不是出口。
+                        return IsExitAddress(raw) ? raw : null;
+                    }
+                    catch { return null; }
+                });
+            }
 
-            for (int waited = 0; waited < budgetMs && hit[0] == null; waited += 80)
-                Thread.Sleep(80);
+            // 用 Task.WhenAny 等第一个**拿到合法 IP**的返回（原来 80ms 轮询）：
+            // 命中即返回，不空等。
+            var pending = new List<Task<string>>(hit);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (pending.Count > 0)
+            {
+                int remain = budgetMs - (int)sw.ElapsedMilliseconds;
+                if (remain <= 0) break;
 
-            return hit[0];
+                var allTasks = new Task[pending.Count + 1];
+                for (int i = 0; i < pending.Count; i++) allTasks[i] = pending[i];
+                allTasks[pending.Count] = Task.Delay(remain);
+                var first = Task.WhenAny(allTasks).Result;
+                if (first == allTasks[pending.Count]) break;   // 超时
+
+                var t = first as Task<string>;
+                pending.Remove(t);
+                if (t != null && t.Status == TaskStatus.RanToCompletion && !string.IsNullOrEmpty(t.Result))
+                    return t.Result;
+            }
+            return null;
         }
 
         // 只查地理位置
@@ -1016,28 +1033,28 @@ namespace V2rayNSwitch
                 new { Name = "ipinfo.io", Url = "https://ipinfo.io/" + ip + "/json" },
             };
 
-            var hits = new List<ExitInfo>();
-            var gate = new object();
-
-            var tasks = sources.Select(src => Task.Run(() =>
+            var tasks = new Task<ExitInfo>[sources.Length];
+            for (int si = 0; si < sources.Length; si++)
             {
-                try
+                var src = sources[si];
+                tasks[si] = Task.Run(() =>
                 {
-                    var json = HttpGet(src.Url, 5000);
-                    var ser = JsonSer;
-                    var obj = ser.Deserialize<Dictionary<string, object>>(json);
-                    if (obj == null) return;
-
-                    var status = GetStr(obj, "status");
-                    if (!string.IsNullOrEmpty(status) && status != "success") return;
-
-                    var cc = ExtractCountry(obj);
-                    var tz = ExtractTz(obj);
-                    if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz)) return;
-
-                    lock (gate)
+                    try
                     {
-                        hits.Add(new ExitInfo
+                        var json = HttpGet(src.Url, 5000);
+                        // 原来用静态 JsonSer.Deserialize —— JavaScriptSerializer 不是线程安全的，
+                        // 这里 4 个 Task.Run 并发调它；改成 Util.ParseJson（已加锁）。
+                        var obj = Util.ParseJson(json);
+                        if (obj == null) return null;
+
+                        var status = GetStr(obj, "status");
+                        if (!string.IsNullOrEmpty(status) && status != "success") return null;
+
+                        var cc = ExtractCountry(obj);
+                        var tz = ExtractTz(obj);
+                        if (string.IsNullOrEmpty(cc) && string.IsNullOrEmpty(tz)) return null;
+
+                        return new ExitInfo
                         {
                             Ok = true,
                             Ip = ip,
@@ -1045,20 +1062,31 @@ namespace V2rayNSwitch
                             City = ExtractCity(obj),
                             Timezone = tz ?? "",
                             Source = src.Name,
-                        });
+                        };
                     }
-                }
-                catch { }
-            })).ToArray();
+                    catch { return null; }
+                });
+            }
 
-            for (int waited = 0; waited < 5200; waited += 80)
+            // Task.WhenAny 代替 80ms 轮询：拿到第一条非空结果就返回
+            // （原逻辑：命中就返回，单条命中时 OrderByDescending 和直接返回等价）
+            var pending = new List<Task<ExitInfo>>(tasks);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (pending.Count > 0)
             {
-                lock (gate)
-                {
-                    if (hits.Count > 0)
-                        return hits.OrderByDescending(h => string.IsNullOrEmpty(h.Timezone) ? 0 : 1).First();
-                }
-                Thread.Sleep(80);
+                int remain = 5200 - (int)sw.ElapsedMilliseconds;
+                if (remain <= 0) break;
+
+                var allTasks = new Task[pending.Count + 1];
+                for (int i = 0; i < pending.Count; i++) allTasks[i] = pending[i];
+                allTasks[pending.Count] = Task.Delay(remain);
+                var first = Task.WhenAny(allTasks).Result;
+                if (first == allTasks[pending.Count]) break;   // 超时
+
+                var t = first as Task<ExitInfo>;
+                pending.Remove(t);
+                if (t != null && t.Status == TaskStatus.RanToCompletion && t.Result != null)
+                    return t.Result;
             }
             return null;
         }
@@ -1101,38 +1129,6 @@ namespace V2rayNSwitch
             return v as Dictionary<string, object>;
         }
 
-        static bool TryReadClashSections(out Dictionary<string, object> dns,
-                                         out Dictionary<string, object> tun,
-                                         out string error)
-        {
-            dns = null;
-            tun = null;
-
-            Dictionary<string, object> outer, inner;
-            if (!TryReadClashDoc(out outer, out inner, out error)) return false;
-
-            object ccRaw;
-            if (!inner.TryGetValue("patchClashConfig", out ccRaw))
-            {
-                error = "没有 patchClashConfig";
-                return false;
-            }
-            var cc = AsDict(ccRaw);
-            if (cc == null) { error = "patchClashConfig 不是对象"; return false; }
-
-            object d, t;
-            if (cc.TryGetValue("dns", out d)) dns = AsDict(d);
-            if (cc.TryGetValue("tun", out t)) tun = AsDict(t);
-            return true;
-        }
-        // 转发到 ClashConfig，保留旧调用点
-        static bool TryReadClashDoc(out Dictionary<string, object> outer,
-                                    out Dictionary<string, object> inner,
-                                    out string error)
-        {
-            return ClashConfig.TryRead(out outer, out inner, out error);
-        }
-
         // HttpWebRequest 默认走 WebRequest.DefaultWebProxy，而后者在 IE 设置里启用了
         // 「自动检测设置」时会去试 WPAD，白白等 2~5 秒。
         // 实测：PowerShell 的 Invoke-WebRequest 从 ipinfo 拿 IP 只要 813ms，
@@ -1141,34 +1137,86 @@ namespace V2rayNSwitch
         // 所以这里自己读注册表：有代理就用，没有就明确直连，不做自动探测。
         static IWebProxy _cachedProxy;
         static bool _proxyResolved;
+        static readonly object _proxyLock = new object();
+
+        /// <summary>代理缓存失效（SetSystemProxy 改完注册表后调用）</summary>
+        public static void InvalidateProxyCache()
+        {
+            lock (_proxyLock)
+            {
+                _proxyResolved = false;
+                _cachedProxy = null;
+            }
+        }
+
+        /// <summary>
+        /// 解析注册表里的 ProxyServer。
+        ///
+        /// 两种写法都要支持：
+        ///   · 单协议：127.0.0.1:30808
+        ///   · 多协议：http=127.0.0.1:30808;https=127.0.0.1:30808
+        ///     （原实现直接 new WebProxy("http://" + server) 会因分号/等号抛异常）
+        /// </summary>
+        static string ParseProxyServer(string server)
+        {
+            if (string.IsNullOrEmpty(server)) return null;
+            server = server.Trim();
+            if (server.Length == 0) return null;
+
+            // 多协议形式（含 '=' 或以 http=/https= 开头）：拆 ';' 取 http or https
+            if (server.IndexOf('=') >= 0)
+            {
+                string httpVal = null, httpsVal = null;
+                foreach (var part in server.Split(';'))
+                {
+                    var p = part.Trim();
+                    if (p.Length == 0) continue;
+                    var eq = p.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var k = p.Substring(0, eq).Trim().ToLowerInvariant();
+                    var v = p.Substring(eq + 1).Trim();
+                    if (v.Length == 0) continue;
+                    if (k == "https") httpsVal = v;
+                    else if (k == "http") httpVal = v;
+                }
+                var pick = httpsVal ?? httpVal;
+                if (string.IsNullOrEmpty(pick)) return null;
+                return pick.IndexOf("://") >= 0 ? pick : "http://" + pick;
+            }
+
+            return server.IndexOf("://") >= 0 ? server : "http://" + server;
+        }
 
         public static IWebProxy GetExplicitProxy()
         {
-            if (_proxyResolved) return _cachedProxy;
-            _proxyResolved = true;
-
-            try
+            lock (_proxyLock)
             {
-                using (var key = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
-                {
-                    if (key != null)
-                    {
-                        var enable = key.GetValue("ProxyEnable");
-                        var server = key.GetValue("ProxyServer") as string;
+                if (_proxyResolved) return _cachedProxy;
+                _proxyResolved = true;
 
-                        if (enable != null && ToIntSafe(enable) != 0 && !string.IsNullOrEmpty(server))
+                try
+                {
+                    using (var key = Registry.CurrentUser.OpenSubKey(
+                        @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                    {
+                        if (key != null)
                         {
-                            // 单协议形式 127.0.0.1:7877
-                            // 多协议形式 http=..;https=.. —— 这种交给 WebProxy 自己解析
-                            _cachedProxy = new WebProxy("http://" + server);
+                            var enable = key.GetValue("ProxyEnable");
+                            var server = key.GetValue("ProxyServer") as string;
+
+                            if (enable != null && ToIntSafe(enable) != 0 && !string.IsNullOrEmpty(server))
+                            {
+                                var parsed = ParseProxyServer(server);
+                                if (!string.IsNullOrEmpty(parsed))
+                                    _cachedProxy = new WebProxy(parsed);
+                            }
                         }
                     }
                 }
-            }
-            catch { }
+                catch { }
 
-            return _cachedProxy;   // null 表示直连
+                return _cachedProxy;   // null 表示直连
+            }
         }
 
 
@@ -1215,6 +1263,21 @@ namespace V2rayNSwitch
         /// 只有 Scamalytics 这种风控站点用得到 —— 它们现在允许 curl 默认 UA，
         /// 但随时可能加规则。带一个浏览器 UA 成本是 0，少一类未来故障。
         /// </summary>
+        /// <summary>URL 的主机是否是本机回环（127.0.0.1 / localhost / ::1）</summary>
+        static bool IsLoopbackUrl(string url)
+        {
+            try
+            {
+                var u = new Uri(url);
+                var h = u.Host.Trim('[', ']');
+                if (string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(h, "::1", StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+            catch { return false; }
+        }
+
         public static string HttpGet(string url, int timeoutMs, bool forceV6, string userAgent)
         {
             // ---- 用系统 curl.exe，不用 .NET 的 HTTP 栈 ----
@@ -1256,20 +1319,26 @@ namespace V2rayNSwitch
             args.Append("--max-time ").Append(Math.Max(1, (timeoutMs + 999) / 1000)).Append(' ');
             args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
             if (forceV6) args.Append("-6 ");
+            if (IsLoopbackUrl(url)) args.Append("--noproxy * ");
             if (!string.IsNullOrEmpty(userAgent))
-                args.Append("-A \"").Append(userAgent.Replace("\"", "'")).Append("\" ");
-            args.Append('"').Append(url.Replace("\"", "\\\"")).Append('"');
+                args.Append("-A ").Append(Util.QuoteArgument(userAgent.Replace("\"", "'"))).Append(' ');
+            args.Append(Util.QuoteArgument(url));
 
-            var output = Util.Run(curl, args.ToString(), timeoutMs + 1500);
+            // 分离 stdout / stderr：curl 的 warning 不能再污染 JSON。
+            string stderr;
+            int exitCode;
+            bool timedOut;
+            var output = Util.Run(curl, args.ToString(), timeoutMs + 1500,
+                                 out stderr, out exitCode, out timedOut);
 
-            // curl 出错时会输出到 stderr 且 stdout 为空。
-            // Util.Run 把两个流合并了，所以「输出为空」就能判断失败。
+            if (timedOut)
+                throw new WebException("请求超时: " + url);
+            if (exitCode != 0)
+                throw new WebException(string.IsNullOrEmpty(stderr)
+                    ? "curl 退出码 " + exitCode
+                    : Util.Truncate(stderr.Trim(), 120));
             if (string.IsNullOrEmpty(output))
                 throw new WebException("请求失败（curl 无输出）: " + url);
-
-            // curl 的常见错误信息，转成更明确的异常
-            if (output.StartsWith("curl: ("))
-                throw new WebException(Util.Truncate(output.Trim(), 100));
 
             return output;
         }
@@ -1292,10 +1361,11 @@ namespace V2rayNSwitch
             args.Append("-sS --compressed ");
             args.Append("--max-time ").Append(Math.Max(1, (timeoutMs + 999) / 1000)).Append(' ');
             args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
+            if (IsLoopbackUrl(url)) args.Append("--noproxy * ");
             if (!string.IsNullOrEmpty(method) && method != "GET")
                 args.Append("-X ").Append(method).Append(' ');
             if (!string.IsNullOrEmpty(bearer))
-                args.Append("-H \"Authorization: Bearer ").Append(bearer).Append("\" ");
+                args.Append("-H ").Append(Util.QuoteArgument("Authorization: Bearer " + bearer)).Append(' ');
 
             string tmp = null;
             try
@@ -1304,14 +1374,22 @@ namespace V2rayNSwitch
                 {
                     tmp = Path.Combine(Path.GetTempPath(), "cs-http-" + Guid.NewGuid().ToString("N") + ".json");
                     File.WriteAllText(tmp, body, new UTF8Encoding(false));
-                    args.Append("-H \"Content-Type: application/json\" ");
-                    args.Append("--data-binary @\"").Append(tmp).Append("\" ");
+                    args.Append("-H ").Append(Util.QuoteArgument("Content-Type: application/json")).Append(' ');
+                    args.Append("--data-binary ").Append(Util.QuoteArgument("@" + tmp)).Append(' ');
                 }
-                args.Append('"').Append(url.Replace("\"", "\\\"")).Append('"');
+                args.Append(Util.QuoteArgument(url));
 
-                var output = Util.Run(curl, args.ToString(), timeoutMs + 1500);
-                if (output != null && output.StartsWith("curl: ("))
-                    throw new WebException(Util.Truncate(output.Trim(), 100));
+                string stderr;
+                int exitCode;
+                bool timedOut;
+                var output = Util.Run(curl, args.ToString(), timeoutMs + 1500,
+                                     out stderr, out exitCode, out timedOut);
+                if (timedOut)
+                    throw new WebException("请求超时: " + url);
+                if (exitCode != 0)
+                    throw new WebException(string.IsNullOrEmpty(stderr)
+                        ? "curl 退出码 " + exitCode
+                        : Util.Truncate(stderr.Trim(), 120));
                 return output;
             }
             finally
@@ -1932,6 +2010,8 @@ namespace V2rayNSwitch
 
                 // 通知系统设置已变（否则部分程序不刷新）
                 RefreshWinInet();
+                // 改完注册表缓存就过期了，否则 GetExplicitProxy 永远返回旧值
+                InvalidateProxyCache();
                 return true;
             }
             catch (Exception ex)
@@ -1986,8 +2066,7 @@ namespace V2rayNSwitch
             return 30808;
         }
 
-        // 保留旧名字 —— NodeScan / Mihomo 里还有调用点。
-        // 改成转发到新实现，避免到处改调用方。
+        // 保留旧名字（兼容老调用方），转发到新实现。
         public static int FindClashMixedPort()
         {
             return FindV2rayPort();
@@ -3641,15 +3720,7 @@ namespace V2rayNSwitch
                     // v2rayN 的节点在 binConfigs\velo-nodes.conf（ini），
                     // 而且多是 masque / mieru —— mihomo 不认那些协议。
                     // 所以必须走**控制接口**（把 API 路径提到前面）。
-                    //
-                    // 旧项目是反过来的：Clash Plus 的 external-controller
-                    // 默认关着，只能读 config.yaml 另起内核实测。
                     var scan = NodeScan.Run(m => Console.WriteLine("  " + m));
-                    if (!scan.Ok && NodeScan.Running == false)
-                    {
-                        Console.WriteLine("  （控制接口路径失败：" + scan.Error + " → 回退读配置文件）");
-                        scan = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
-                    }
                     var dump = NodeScan.Format(scan);
                     Console.WriteLine();
                     Console.WriteLine(dump);
@@ -3698,11 +3769,6 @@ namespace V2rayNSwitch
 
                     Console.WriteLine();
                     var tr = NodeScan.Run(m => Console.WriteLine("  " + m));
-                    if (!tr.Ok && NodeScan.Running == false)
-                    {
-                        Console.WriteLine("  （控制接口路径失败：" + tr.Error + " → 回退读配置文件）");
-                        tr = NodeScan.RunFromConfig(m => Console.WriteLine("  " + m));
-                    }
                     var dump2 = NodeScan.Format(tr);
                     Console.WriteLine();
                     Console.WriteLine(dump2);

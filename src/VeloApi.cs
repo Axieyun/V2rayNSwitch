@@ -45,34 +45,113 @@ namespace V2rayNSwitch
         public static string Secret = "";    // 有就带 Authorization
         public static string LastError = "";
 
-        static readonly JavaScriptSerializer Ser =
-            new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-
         // ---------------------------------------------------------------
         // 初始化：从 binConfigs\config.json 的 api-listen 读端口
         // ---------------------------------------------------------------
 
+        /// <summary>
+        /// 解析 api-listen 之类的监听地址成 http://host:port 形式。
+        ///
+        /// 兼容：
+        ///   api-listen = 127.0.0.1:30813
+        ///   api-listen = 0.0.0.0:30813      → 127.0.0.1:30813
+        ///   api-listen = [::]:30813         → 127.0.0.1:30813
+        ///   api-listen = :30813             → 127.0.0.1:30813
+        /// </summary>
+        static string NormalizeApiListen(string v)
+        {
+            v = (v ?? "").Trim().Trim('"', '\'');
+            if (v.Length == 0) return null;
+            if (v.StartsWith(":")) return "127.0.0.1" + v;
+            if (v.StartsWith("[::]:", StringComparison.OrdinalIgnoreCase))
+                return "127.0.0.1:" + v.Substring(5);
+            if (v.StartsWith("::", StringComparison.OrdinalIgnoreCase))
+                return "127.0.0.1:" + v.Substring(2).TrimStart(':');
+            v = v.Replace("0.0.0.0:", "127.0.0.1:");
+            return v;
+        }
+
         public static bool Discover(string binConfigPath)
         {
+            // 清理旧 Secret —— 新配置里没有 secret 时，不能沿用上次留下的
+            Secret = "";
+
+            // ---- 0. 环境变量优先：V2RAYNSWITCH_API ----
+            // 文档里承诺支持（NodeScan.cs 也有提），原来代码根本没读。
+            // 支持两种写法：127.0.0.1:30813 / http://127.0.0.1:30813
+            try
+            {
+                var env = (Environment.GetEnvironmentVariable("V2RAYNSWITCH_API") ?? "").Trim();
+                if (env.Length > 0)
+                {
+                    if (env.IndexOf("://") < 0) env = "http://" + env;
+                    Uri u;
+                    if (Uri.TryCreate(env, UriKind.Absolute, out u) &&
+                        !string.IsNullOrEmpty(u.Host))
+                    {
+                        // 规范化 Host:Port —— http://0.0.0.0:30813 / http://[::]:30813
+                        // 都要换成 127.0.0.1；保持 scheme（http/https）。
+                        // 注意 Uri.Host 会把 [::] 展开成 [0000:0000:...:0000]，所以用 IPAddress 解析。
+                        string host = u.Host.Trim('[', ']');
+                        string hostPort;
+                        if (host.IndexOf(':') >= 0)
+                        {
+                            IPAddress addr;
+                            if (IPAddress.TryParse(host, out addr) &&
+                                (addr.Equals(IPAddress.IPv6Any) || IPAddress.IsLoopback(addr)))
+                                hostPort = "127.0.0.1:" + u.Port;
+                            else if (addr != null)
+                                hostPort = "[" + host + "]:" + u.Port;
+                            else
+                                hostPort = NormalizeApiListen(host + ":" + u.Port);
+                        }
+                        else if (host == "0.0.0.0")
+                            hostPort = "127.0.0.1:" + u.Port;
+                        else
+                            hostPort = NormalizeApiListen(host + ":" + u.Port);
+                        Base = u.Scheme + "://" + hostPort;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+
             try
             {
                 if (!string.IsNullOrEmpty(binConfigPath) && File.Exists(binConfigPath))
                 {
+                    string foundBase = null;
                     foreach (var line in File.ReadAllLines(binConfigPath, Encoding.UTF8))
                     {
                         var t = line.Trim();
-                        if (!t.StartsWith("api-listen")) continue;
+                        if (t.Length == 0 || t.StartsWith("#")) continue;
+
                         var eq = t.IndexOf('=');
                         if (eq <= 0) continue;
-                        var v = t.Substring(eq + 1).Trim().Trim('"');
-                        if (v.Length > 0)
+                        var key = t.Substring(0, eq).Trim().ToLowerInvariant();
+                        var val = t.Substring(eq + 1).Trim().Trim('"', '\'');
+
+                        // secret / api-secret —— **整键名精确匹配**
+                        // （原来 StartsWith("secret") 会把 secret-foo 当成 secret）
+                        if (key == "secret" || key == "api-secret")
                         {
-                            var host = v.StartsWith(":") ? "127.0.0.1" + v : v;
-                            // api-listen 可能是 0.0.0.0:30813，本地访问改 127.0.0.1
-                            host = host.Replace("0.0.0.0:", "127.0.0.1:");
-                            Base = "http://" + host;
-                            return true;
+                            if (val.Length > 0) Secret = val;
+                            continue;
                         }
+
+                        if (key == "api-listen")
+                        {
+                            var host = NormalizeApiListen(val);
+                            if (!string.IsNullOrEmpty(host)) foundBase = "http://" + host;
+                            // 不能在这里 return —— 后面的 secret 可能还没读到
+                        }
+                    }
+
+                    // 读完整份文件再定 Base
+                    if (foundBase != null)
+                    {
+                        Base = foundBase;
+                        return true;
                     }
                 }
             }
@@ -122,11 +201,16 @@ namespace V2rayNSwitch
 
         public static VersionInfo GetVersion()
         {
+            return GetVersion(null);
+        }
+
+        public static VersionInfo GetVersion(string baseUrl)
+        {
             try
             {
-                var s = Http("GET", Base + "/version", null);
+                var s = Http("GET", (string.IsNullOrEmpty(baseUrl) ? Base : baseUrl) + "/version", null);
                 if (string.IsNullOrEmpty(s)) return null;
-                var d = Ser.Deserialize<Dictionary<string, object>>(s);
+                var d = Util.ParseJson(s);
                 if (d == null) return null;
                 var v = new VersionInfo { Raw = s };
                 object o;
@@ -155,11 +239,16 @@ namespace V2rayNSwitch
 
         public static RuntimeConfig GetConfigs()
         {
+            return GetConfigs(null);
+        }
+
+        public static RuntimeConfig GetConfigs(string baseUrl)
+        {
             try
             {
-                var s = Http("GET", Base + "/configs", null);
+                var s = Http("GET", (string.IsNullOrEmpty(baseUrl) ? Base : baseUrl) + "/configs", null);
                 if (string.IsNullOrEmpty(s)) return null;
-                var d = Ser.Deserialize<Dictionary<string, object>>(s);
+                var d = Util.ParseJson(s);
                 if (d == null) return null;
                 var c = new RuntimeConfig { Raw = s };
                 object o;
@@ -207,12 +296,17 @@ namespace V2rayNSwitch
         /// <summary>读全部节点（/proxies）</summary>
         public static Dictionary<string, ProxyNode> GetProxies()
         {
+            return GetProxies(null);
+        }
+
+        public static Dictionary<string, ProxyNode> GetProxies(string baseUrl)
+        {
             var res = new Dictionary<string, ProxyNode>();
             try
             {
-                var s = Http("GET", Base + "/proxies", null);
+                var s = Http("GET", (string.IsNullOrEmpty(baseUrl) ? Base : baseUrl) + "/proxies", null);
                 if (string.IsNullOrEmpty(s)) return res;
-                var root = Ser.Deserialize<Dictionary<string, object>>(s);
+                var root = Util.ParseJson(s);
                 object pobj;
                 if (root == null || !root.TryGetValue("proxies", out pobj)) return res;
                 var map = pobj as Dictionary<string, object>;
@@ -252,11 +346,17 @@ namespace V2rayNSwitch
         /// <summary>读某个组（含可选节点列表和当前选中）</summary>
         public static ProxyGroup GetGroup(string groupName)
         {
+            return GetGroup(groupName, null);
+        }
+
+        public static ProxyGroup GetGroup(string groupName, string baseUrl)
+        {
             try
             {
-                var s = Http("GET", Base + "/proxies/" + Uri.EscapeDataString(groupName), null);
+                var s = Http("GET", (string.IsNullOrEmpty(baseUrl) ? Base : baseUrl) +
+                                  "/proxies/" + Uri.EscapeDataString(groupName), null);
                 if (string.IsNullOrEmpty(s)) return null;
-                var d = Ser.Deserialize<Dictionary<string, object>>(s);
+                var d = Util.ParseJson(s);
                 if (d == null) return null;
                 var g = new ProxyGroup { Name = groupName };
                 object o;
@@ -283,11 +383,17 @@ namespace V2rayNSwitch
         /// </summary>
         public static bool SelectNode(string group, string node, out string error)
         {
+            return SelectNode(group, node, null, out error);
+        }
+
+        public static bool SelectNode(string group, string node, string baseUrl, out string error)
+        {
             error = "";
             try
             {
                 var body = "{\"name\":" + JsonStr(node) + "}";
-                var code = HttpCode("PUT", Base + "/proxies/" + Uri.EscapeDataString(group), body);
+                var code = HttpCode("PUT", (string.IsNullOrEmpty(baseUrl) ? Base : baseUrl) +
+                                           "/proxies/" + Uri.EscapeDataString(group), body);
                 if (code >= 200 && code < 300) return true;
                 error = "切节点失败 (HTTP " + code + ") " + LastError;
                 return false;
@@ -315,16 +421,27 @@ namespace V2rayNSwitch
         /// </summary>
         public static Dictionary<string, int> GroupDelay(string group, int timeoutMs)
         {
+            return GroupDelay(group, timeoutMs, null);
+        }
+
+        public static Dictionary<string, int> GroupDelay(string group, int timeoutMs, string baseUrl)
+        {
             var res = new Dictionary<string, int>();
             try
             {
                 // url 要 URL 编码（浏览器里能直接写，但 curl 参数里 % 会被解析）
-                var url = Base + "/group/" + Uri.EscapeDataString(group)
+                var url = (string.IsNullOrEmpty(baseUrl) ? Base : baseUrl)
+                        + "/group/" + Uri.EscapeDataString(group)
                         + "/delay?timeout=" + Math.Max(1000, timeoutMs)
                         + "&url=" + Uri.EscapeDataString("http://cp.cloudflare.com/generate_204");
-                var s = Http("GET", url, null);
+                // 原来的 Http() 走 RunCurl 的 12s 硬超时 —— 147 条节点并发测要好几秒，
+                // 偶尔会被 12s 截断（返回空/不完整 → 整体判定失败）。
+                // 这里给总超时 Math.Max(20000, Math.Min(60000, timeoutMs * 8))，
+                // 既不会 12s 误杀，也有上限。
+                int total = Math.Max(20000, Math.Min(60000, timeoutMs * 8));
+                var s = Http("GET", url, null, total);
                 if (string.IsNullOrEmpty(s)) return res;
-                var d = Ser.Deserialize<Dictionary<string, object>>(s);
+                var d = Util.ParseJson(s);
                 if (d == null) return res;
                 foreach (var kv in d)
                 {
@@ -390,6 +507,107 @@ namespace V2rayNSwitch
         // HTTP 底层（curl.exe —— .NET 栈在这个环境下会挂）
         // ---------------------------------------------------------------
 
+        /// <summary>URL 的 Host 是否是本机回环（127.0.0.1 / localhost / ::1）</summary>
+        static bool IsLoopbackHost(string url)
+        {
+            try
+            {
+                var u = new Uri(url);
+                var h = u.Host.Trim('[', ']');
+                if (string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(h, "::1", StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 本机回环直连（HttpWebRequest，显式 Proxy=null）。
+        ///
+        /// 为什么：控制接口都在 127.0.0.1 —— 走 curl.exe 每次要起一个子进程
+        /// （50~150ms）还得写临时文件。用 HttpWebRequest **显式 Proxy = null**
+        /// 就彻底绕开了系统代理 / WPAD / fake-ip（.NET 栈卡 30s 的根因是走系统代理；
+        /// 直连回环没有 DNS/代理，不会卡）。
+        ///
+        /// 返回：拿到 HTTP 响应（含 4xx/5xx）时 `httpCode > 0` 且返回响应体
+        /// （statusOnly 时返回 null 但 httpCode 有效）；连接层失败时 `httpCode == 0`
+        /// 且返回 null —— 调用方据此决定是否回退 curl。
+        /// </summary>
+        static string HttpLoopback(string method, string url, string body, bool statusOnly,
+                                   int timeoutMs, out int httpCode)
+        {
+            httpCode = 0;
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Proxy = null;                       // 关键：彻底不走系统代理
+                req.Method = method;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.KeepAlive = true;
+                req.ServicePoint.Expect100Continue = false;
+
+                if (!string.IsNullOrEmpty(Secret))
+                    req.Headers["Authorization"] = "Bearer " + Secret;
+
+                if (body != null)
+                {
+                    req.ContentType = "application/json";
+                    var bytes = new UTF8Encoding(false).GetBytes(body);
+                    req.ContentLength = bytes.Length;
+                    using (var s = req.GetRequestStream())
+                        s.Write(bytes, 0, bytes.Length);
+                }
+                else if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
+                {
+                    req.ContentLength = 0;
+                }
+
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                {
+                    httpCode = (int)resp.StatusCode;
+                    LastError = "";          // 2xx 成功 —— 清掉上一次的错误
+                    if (statusOnly) return null;
+                    using (var rs = resp.GetResponseStream())
+                    using (var sr = new StreamReader(rs, Encoding.UTF8))
+                        return sr.ReadToEnd();
+                }
+            }
+            catch (WebException we)
+            {
+                var r = we.Response as HttpWebResponse;
+                if (r != null)
+                {
+                    // 连接成功，HTTP 层返回 4xx/5xx —— httpCode 有效，不回退
+                    httpCode = (int)r.StatusCode;
+                    string errBody = null;
+                    try
+                    {
+                        using (var rs = r.GetResponseStream())
+                        using (var sr = new StreamReader(rs, Encoding.UTF8))
+                            errBody = sr.ReadToEnd();
+                    }
+                    catch { }
+                    try { r.Dispose(); } catch { }
+                    // 4xx/5xx 也要更新 LastError —— 否则 SelectNode/SetMode 报错时
+                    // 带出的是上一次残留的旧错误或空串
+                    LastError = "HTTP " + httpCode +
+                                (string.IsNullOrEmpty(errBody) ? "" : " " + Util.Truncate(errBody.Trim(), 120));
+                    return errBody;
+                }
+                // 连接层异常（端口未开等）—— httpCode 保持 0，让调用方回退 curl
+                LastError = we.Message;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                return null;
+            }
+        }
+
         /// <summary>
         /// 发请求返回 body。
         ///
@@ -397,18 +615,43 @@ namespace V2rayNSwitch
         /// 这个项目从 ClashSwitch 继承了一条经验 —— 走系统代理时 .NET 的
         /// HTTP 栈会卡 30 秒（fake-ip 环境下）。curl.exe 没有这个问题。
         /// 而且 curl 支持显式 --noproxy，能保证这条请求不被自己代理掉。
+        ///
+        /// 本机回环 URL 例外：先试 HttpLoopback（Proxy=null 直连，免子进程），
+        /// 连接层失败再回退 curl。
         /// </summary>
         static string Http(string method, string url, string body)
         {
+            return Http(method, url, body, 12000);
+        }
+
+        static string Http(string method, string url, string body, int timeoutMs)
+        {
+            if (IsLoopbackHost(url))
+            {
+                int lbCode;
+                var lb = HttpLoopback(method, url, body, false, timeoutMs, out lbCode);
+                if (lbCode > 0) return lb;
+            }
             int exitCode;
-            var output = RunCurl(method, url, body, false, out exitCode);
+            var output = RunCurl(method, url, body, false, out exitCode, timeoutMs);
             return exitCode == 0 ? output : null;
         }
 
         static int HttpCode(string method, string url, string body)
         {
+            return HttpCode(method, url, body, 12000);
+        }
+
+        static int HttpCode(string method, string url, string body, int timeoutMs)
+        {
+            if (IsLoopbackHost(url))
+            {
+                int lbCode;
+                HttpLoopback(method, url, body, true, timeoutMs, out lbCode);
+                if (lbCode > 0) return lbCode;
+            }
             int exitCode;
-            var response = RunCurl(method, url, body, true, out exitCode);
+            var response = RunCurl(method, url, body, true, out exitCode, timeoutMs);
             int code;
             if (exitCode != 0 || !int.TryParse((response ?? "").Trim(), out code)) return 0;
             return code;
@@ -418,13 +661,20 @@ namespace V2rayNSwitch
         /// 统一运行 curl：分别排空 stdout/stderr，设置进程级硬超时，并检查退出码。
         /// 旧实现只读 stdout 后才 WaitForExit，既没有硬杀超时进程，也会丢掉 curl
         /// 的错误信息；有请求失败时调用方只能看到空响应。
+        ///
+        /// timeoutMs 为总超时（默认 12000）。
         /// </summary>
         static string RunCurl(string method, string url, string body, bool statusOnly,
                               out int exitCode)
         {
+            return RunCurl(method, url, body, statusOnly, out exitCode, 12000);
+        }
+
+        static string RunCurl(string method, string url, string body, bool statusOnly,
+                              out int exitCode, int timeoutMs)
+        {
             exitCode = -1;
             string bodyFile = null;
-            Process process = null;
             try
             {
                 var curl = Path.Combine(
@@ -435,8 +685,8 @@ namespace V2rayNSwitch
                 var args = new List<string>();
                 args.Add("--silent");
                 args.Add("--show-error");
-                args.Add("--max-time"); args.Add("12");
-                args.Add("--connect-timeout"); args.Add("5");
+                args.Add("--max-time"); args.Add(Math.Max(1, (timeoutMs + 999) / 1000).ToString());
+                args.Add("--connect-timeout"); args.Add(Math.Max(1, Math.Min(5, timeoutMs / 1000)).ToString());
                 args.Add("--noproxy"); args.Add("*");
                 args.Add("--request"); args.Add(method);
 
@@ -464,56 +714,30 @@ namespace V2rayNSwitch
                 for (int i = 0; i < args.Count; i++)
                 {
                     if (i > 0) quoted.Append(' ');
-                    quoted.Append(QuoteArgument(args[i]));
+                    quoted.Append(Util.QuoteArgument(args[i]));
                 }
 
-                var psi = new ProcessStartInfo(curl, quoted.ToString());
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = Encoding.UTF8;
-                psi.StandardErrorEncoding = Encoding.UTF8;
+                string stderr;
+                bool timedOut;
+                var response = Util.Run(curl, quoted.ToString(), timeoutMs + 3000,
+                                        out stderr, out exitCode, out timedOut);
 
-                process = Process.Start(psi);
-                var stdout = new StringBuilder();
-                var stderr = new StringBuilder();
-                var readerProcess = process;
-                var outReader = new Thread(delegate()
+                if (timedOut)
                 {
-                    try { stdout.Append(readerProcess.StandardOutput.ReadToEnd()); } catch { }
-                });
-                var errReader = new Thread(delegate()
-                {
-                    try { stderr.Append(readerProcess.StandardError.ReadToEnd()); } catch { }
-                });
-                outReader.IsBackground = true;
-                errReader.IsBackground = true;
-                outReader.Start();
-                errReader.Start();
-
-                var exited = process.WaitForExit(15000);
-                if (!exited)
-                {
-                    try { process.Kill(); process.WaitForExit(1000); } catch { }
-                    LastError = "curl 请求超过 15 秒，已终止";
+                    LastError = "curl 请求超过 " + ((timeoutMs + 3000) / 1000) + " 秒，已终止";
+                    exitCode = -1;
+                    return response;
                 }
 
-                try { outReader.Join(500); } catch { }
-                try { errReader.Join(500); } catch { }
-
-                if (!exited) return stdout.ToString();
-
-                exitCode = process.ExitCode;
                 if (exitCode == 0)
                     LastError = "";
                 else
                 {
-                    var detail = stderr.ToString().Trim();
+                    var detail = (stderr ?? "").Trim();
                     LastError = string.IsNullOrEmpty(detail)
                         ? "curl 退出码 " + exitCode : detail;
                 }
-                return stdout.ToString();
+                return response;
             }
             catch (Exception ex)
             {
@@ -522,11 +746,6 @@ namespace V2rayNSwitch
             }
             finally
             {
-                if (process != null)
-                {
-                    try { if (!process.HasExited) process.Kill(); } catch { }
-                    try { process.Dispose(); } catch { }
-                }
                 if (bodyFile != null)
                 {
                     try { File.Delete(bodyFile); } catch { }
@@ -537,40 +756,16 @@ namespace V2rayNSwitch
         /// <summary>为 ProcessStartInfo.Arguments 安全地引用单个参数。</summary>
         static string QuoteArgument(string value)
         {
-            var text = value ?? "";
-            var result = new StringBuilder();
-            result.Append('"');
-            int slashes = 0;
-            foreach (var ch in text)
-            {
-                if (ch == '\\')
-                {
-                    slashes++;
-                    continue;
-                }
-                if (ch == '"')
-                {
-                    result.Append('\\', slashes * 2 + 1);
-                    result.Append('"');
-                }
-                else
-                {
-                    result.Append('\\', slashes);
-                    result.Append(ch);
-                }
-                slashes = 0;
-            }
-            result.Append('\\', slashes * 2);
-            result.Append('"');
-            return result.ToString();
+            return Util.QuoteArgument(value);
         }
 
         /// <summary>JSON 字符串字面量（转义引号和反斜杠）</summary>
         static string JsonStr(string s)
         {
             if (s == null) return "null";
-            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
-                            .Replace("\n", "\\n").Replace("\r", "\\r") + "\"";
+            // 改用 Util.SerializeJson：原来的手写实现没处理 \t \b \f 和 \u00XX，
+            // 某些节点名带这些控制字符时会产出非法 JSON。
+            return Util.SerializeJson(s) ?? "null";
         }
     }
 }

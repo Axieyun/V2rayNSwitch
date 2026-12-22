@@ -63,13 +63,26 @@ namespace V2rayNSwitch
             new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = int.MaxValue };
 
         /// <summary>
+        /// `JavaScriptSerializer` 不是线程安全的 —— 它内部有可变的成员状态。
+        /// ParseJson / SerializeJson 会在多个 Task.Run 里并发调用（IpRisk 多源并发、
+        /// Core.QueryGeo 的 4 个并行请求），并发访问会丢数据或抛异常。
+        /// 原来注释写「只读用法是安全的」是错的 —— 加锁保护。
+        /// </summary>
+        static readonly object _serLock = new object();
+
+        /// <summary>
         /// 把 JSON 反序列化成字典。失败返回 null。
-        /// 复用同一个 Serializer 实例（线程安全性：只读用法是安全的）。
         /// </summary>
         public static Dictionary<string, object> ParseJson(string json)
         {
             if (string.IsNullOrEmpty(json)) return null;
-            try { return _ser.Deserialize<Dictionary<string, object>>(json); }
+            try
+            {
+                lock (_serLock)
+                {
+                    return _ser.Deserialize<Dictionary<string, object>>(json);
+                }
+            }
             catch { return null; }
         }
 
@@ -100,8 +113,50 @@ namespace V2rayNSwitch
         /// <summary>把对象序列化回 JSON（往返测试用）</summary>
         public static string SerializeJson(object o)
         {
-            try { return _ser.Serialize(o); }
+            try
+            {
+                lock (_serLock)
+                {
+                    return _ser.Serialize(o);
+                }
+            }
             catch { return null; }
+        }
+
+        /// <summary>
+        /// 为 ProcessStartInfo.Arguments 安全地引用单个参数。
+        ///
+        /// 原来在 VeloApi.cs 里有一份私有的 QuoteArgument —— 现在提上来共用
+        /// （Core 的 curl 参数、VeloApi 的 curl 参数都要转义）。
+        /// </summary>
+        public static string QuoteArgument(string value)
+        {
+            var text = value ?? "";
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int slashes = 0;
+            foreach (var ch in text)
+            {
+                if (ch == '\\')
+                {
+                    slashes++;
+                    continue;
+                }
+                if (ch == '"')
+                {
+                    sb.Append('\\', slashes * 2 + 1);
+                    sb.Append('"');
+                }
+                else
+                {
+                    sb.Append('\\', slashes);
+                    sb.Append(ch);
+                }
+                slashes = 0;
+            }
+            sb.Append('\\', slashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         /// <summary>从 JSON 里取布尔字段</summary>
@@ -142,11 +197,67 @@ namespace V2rayNSwitch
             return m.Success ? m.Groups[1].Value : null;
         }
 
+        /// <summary>
+        /// 解 JSON 字符串转义 —— 含 `\uXXXX`（ip-api 的 "AT\u0026T" 要解成 "AT&T"；
+        /// 原来只处理了 \" \\ \n \r \t，所以界面里显示成字面的 `AT\u0026T`）。
+        /// 同时处理 \/、\b、\f 这些合法 JSON 转义。
+        /// </summary>
         static string Unescape(string s)
         {
-            if (s.IndexOf('\\') < 0) return s;
-            return s.Replace("\\\"", "\"").Replace("\\\\", "\\")
-                    .Replace("\\n", "\n").Replace("\\r", "\r").Replace("\\t", "\t");
+            if (string.IsNullOrEmpty(s) || s.IndexOf('\\') < 0) return s;
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c != '\\' || i + 1 >= s.Length) { sb.Append(c); continue; }
+                char e = s[i + 1];
+                switch (e)
+                {
+                    case '"': sb.Append('"'); i++; break;
+                    case '\\': sb.Append('\\'); i++; break;
+                    case '/': sb.Append('/'); i++; break;
+                    case 'n': sb.Append('\n'); i++; break;
+                    case 'r': sb.Append('\r'); i++; break;
+                    case 't': sb.Append('\t'); i++; break;
+                    case 'b': sb.Append('\b'); i++; break;
+                    case 'f': sb.Append('\f'); i++; break;
+                    case 'u':
+                        {
+                            if (i + 5 < s.Length)
+                            {
+                                int code;
+                                if (int.TryParse(s.Substring(i + 2, 4),
+                                        System.Globalization.NumberStyles.HexNumber,
+                                        System.Globalization.CultureInfo.InvariantCulture, out code))
+                                {
+                                    // 处理代理对（\uD83D\uDE00）
+                                    if (code >= 0xD800 && code <= 0xDBFF && i + 11 < s.Length &&
+                                        s[i + 6] == '\\' && s[i + 7] == 'u')
+                                    {
+                                        int low;
+                                        if (int.TryParse(s.Substring(i + 8, 4),
+                                                System.Globalization.NumberStyles.HexNumber,
+                                                System.Globalization.CultureInfo.InvariantCulture, out low) &&
+                                            low >= 0xDC00 && low <= 0xDFFF)
+                                        {
+                                            sb.Append((char)code);
+                                            sb.Append((char)low);
+                                            i += 11;
+                                            break;
+                                        }
+                                    }
+                                    sb.Append((char)code);
+                                    i += 5;
+                                    break;
+                                }
+                            }
+                            sb.Append(c);
+                            break;
+                        }
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
         }
 
         /// <summary>
@@ -175,9 +286,36 @@ namespace V2rayNSwitch
         ///
         /// 用 ReadToEndAsync 而不是同步 ReadToEnd —— 同步读在输出超过
         /// 管道缓冲区（约 4KB）时会死锁：子进程等缓冲区腾空，父进程等子进程退出。
+        ///
+        /// **注意（2026-12-20）**：这个重载把 stderr 拼进了 stdout —— curl.exe
+        /// 的警告会被混进 JSON。需要分开的调用方请用 4 个 out 参数的重载。
         /// </summary>
         public static string Run(string exe, string args, int timeoutMs = 15000)
         {
+            string stderr;
+            int exitCode;
+            bool timedOut;
+            var stdout = Run(exe, args, timeoutMs, out stderr, out exitCode, out timedOut);
+            return stdout + stderr;
+        }
+
+        /// <summary>
+        /// 跑一个隐藏进程，**stdout 与 stderr 分开返回**。
+        ///
+        /// 新增原因（2026-12-20）：
+        ///   curl.exe 在 stderr 吐任意 warning（比如证书提示、重定向提示）时，
+        ///   老重载会把它拼在 stdout 后面 → JSON 解析直接崩。
+        ///
+        /// 返回纯 stdout（失败也返回已经读到的内容，空串表没输出）；
+        /// `stderr` / `exitCode` / `timedOut` 走 out 参数（方法本身不抛异常）。
+        /// </summary>
+        public static string Run(string exe, string args, int timeoutMs,
+                                 out string stderr, out int exitCode, out bool timedOut)
+        {
+            stderr = "";
+            exitCode = -1;
+            timedOut = false;
+
             Process p = null;
             try
             {
@@ -223,20 +361,22 @@ namespace V2rayNSwitch
 
                 if (!p.WaitForExit(timeoutMs))
                 {
+                    timedOut = true;
                     try
                     {
                         p.Kill();
                         p.WaitForExit(1500);
                     }
                     catch { }
-                    return "";
+                    return sb.ToString();
                 }
 
                 // 子进程已退出，等读线程收尾（最多再等 500ms）
                 try { readOut.Join(500); } catch { }
                 try { readErr.Join(500); } catch { }
 
-                sb.Append(errSb);
+                exitCode = p.ExitCode;
+                stderr = errSb.ToString();
                 return sb.ToString();
             }
             catch { return ""; }
@@ -273,15 +413,47 @@ namespace V2rayNSwitch
         /// <summary>写文本（UTF-8 无 BOM），失败返回 false</summary>
         public static bool WriteFile(string path, string content)
         {
+            return WriteFileAtomic(path, content);
+        }
+
+        /// <summary>
+        /// 原子写文件（同目录临时文件 → 替换/搬移）。
+        ///
+        /// 用「写 tmp → File.Replace / File.Move」而不是直接 WriteAllText：
+        /// 写到一半崩掉/断电，原文件要么是旧的完整内容、要么根本没有
+        /// —— 不会留下半截文件把上一份 14 分钟的体检报告毁掉。
+        ///
+        /// `File.Replace` 要求目标已存在；目标不存在用 `File.Move`。
+        /// </summary>
+        public static bool WriteFileAtomic(string path, string content)
+        {
+            string tmp = null;
             try
             {
                 var dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
-                File.WriteAllText(path, content ?? "", new UTF8Encoding(false));
+
+                tmp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+                File.WriteAllText(tmp, content ?? "", new UTF8Encoding(false));
+
+                if (File.Exists(path))
+                    File.Replace(tmp, path, null);
+                else
+                    File.Move(tmp, path);
                 return true;
             }
-            catch { return false; }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (tmp != null && File.Exists(tmp))
+                {
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
         }
 
         /// <summary>复制文件做备份（.bak-时间戳），失败静默</summary>
@@ -304,6 +476,51 @@ namespace V2rayNSwitch
         {
             if (string.IsNullOrEmpty(s)) return "";
             return s.Length <= n ? s : s.Substring(0, n) + "…";
+        }
+
+        // -----------------------------------------------------------------
+        // 表格排版 —— 原来 NodeScan / NodeScanStore / MainForm 各有一份
+        // （PadV / Pad / Fit / Short 语义几乎一样，只是 Short 差一格）
+        // -----------------------------------------------------------------
+
+        /// <summary>按视觉宽度补空格（中文算 2 格），否则表格会错位</summary>
+        public static string PadVisual(string s, int width)
+        {
+            if (s == null) s = "";
+            int w = 0;
+            foreach (var ch in s) w += ch > 0x2E80 ? 2 : 1;
+            if (w >= width) return s;
+            return s + new string(' ', width - w);
+        }
+
+        /// <summary>
+        /// 按**视觉宽度**截断到 width（中文算 2 格），超了补「…」。
+        /// 定宽列的表格用 FitVisual 再 PadVisual。
+        /// </summary>
+        public static string FitVisual(string s, int width)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (width <= 0) return "";
+            int w = 0, i = 0;
+            foreach (var ch in s)
+            {
+                int cw = ch > 0x2E80 ? 2 : 1;
+                if (w + cw > width - 1) break;   // 留一格给「…」
+                w += cw;
+                i++;
+            }
+            if (i >= s.Length) return s;
+            return s.Substring(0, i) + "…";
+        }
+
+        /// <summary>按字符数截断（结果长度 ≤ max，含末尾省略号）</summary>
+        public static string Shorten(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (max <= 0) return "";
+            if (s.Length <= max) return s;
+            if (max == 1) return "…";
+            return s.Substring(0, max - 1) + "…";
         }
 
         /// <summary>
@@ -335,28 +552,54 @@ namespace V2rayNSwitch
             return Truncate(ip, 20);
         }
 
+        // -----------------------------------------------------------------
+        // IP 打码用的静态正则（原先是每次调用都 Regex.Matches 现编译）
+        // -----------------------------------------------------------------
+
+        /// <summary>IPv4 候选（四段数字点）。范围合法性另判。</summary>
+        static readonly Regex ReIpv4Candidate =
+            new Regex(@"(?:\d{1,3}\.){3}\d{1,3}", RegexOptions.Compiled);
+
+        /// <summary>
+        /// IPv6 粗候选。
+        ///
+        /// **不能**用宽松的 `(?:hex{1,4}:){1,7}...` —— 那个会把 `09:11`（时间）、
+        /// `abc:def`、`1234:5678` 这类普通 a:b 串当成 IPv6 打码。
+        /// 现在三选一：
+        ///   1. 带 `::` 压缩段且前面有组：`2001:db8::1` / `2001:db8a::1`
+        ///   2. 以 `::` 开头：`::1`（回调里跳过回环）
+        ///   3. 至少 4 组完整的（≥3 个冒号）：`2001:4860:4860::8888` 之外的完整写法
+        /// </summary>
+        static readonly Regex ReIpv6Candidate = new Regex(
+            @"(?:[0-9a-fA-F]{1,4}:){1,7}:(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*)?"
+            + @"|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}"
+            + @"|(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}",
+            RegexOptions.Compiled);
+
+        /// <summary>
+        /// 一次解析 IPv4 四段；非法返回 false。
+        /// （原来 LooksLikeIpv4 / IsDocReserved / IsPrivateV4 各自 Split('.')）
+        /// </summary>
+        static bool ParseIpv4(string ip, out int a, out int b, out int c, out int d)
+        {
+            a = b = c = d = 0;
+            var p = ip.Split('.');
+            if (p.Length != 4) return false;
+            if (!int.TryParse(p[0], out a) || !int.TryParse(p[1], out b) ||
+                !int.TryParse(p[2], out c) || !int.TryParse(p[3], out d)) return false;
+            return a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255;
+        }
+
         /// <summary>
         /// 把**任意一段文本**里出现的真实 IP 全部打码。
         ///
-        /// ## 为什么需要这个（v4.9.4）
+        /// 保留：公共 DNS、RFC 5737 / RFC 3849 文档保留段、私网/回环/链路本地、
+        /// 版本号风格（1.0.0.0）。其余一律按 <see cref="MaskIp"/> 打码（IPv4 留前两段）。
         ///
-        /// 节点体检会往 `node-scan.txt` 写一整张表，里面是用户**全部真实节点**的
-        /// 出口 IP。这个文件在 `dist/` 下、被 .gitignore 挡住，所以没进仓库 ——
-        /// 但它躺在用户磁盘上。只要哪天把 dist 整个打包发出去、或者用别的工具
-        /// 同步这个目录，13 个节点 IP 就全出去了。
-        ///
-        /// 用户当初就是因为「发行版 zip 里有真实 IP」删过整个仓库，
-        /// 这个输出文件和那条是同一个漏水口，只是换了个方向。
-        ///
-        /// ## 保留什么
-        ///
-        /// 以下不算隐私，**原样保留**：
-        ///   · 公共 DNS（1.1.1.1 / 8.8.8.8 / 223.5.5.5 / 119.29.29.29 / 114.114.114.114）
-        ///   · RFC 5737 / RFC 3849 文档保留段（192.0.2.x / 198.51.100.x / 203.0.113.x / 2001:db8::）
-        ///   · 私网 / 回环 / 链路本地
-        ///   · 形如 1.0.0.0 的版本号（"Chrome/131.0.0.0" 这类 UA 片段）
-        ///
-        /// 其余一律按 <see cref="MaskIp"/> 的规则打码（IPv4 留前两段）。
+        /// 不能用 `\b`：中文在 .NET 里属于 `\w`，中文紧邻 IP 时没有边界会漏掉。
+        /// 所以手动扫描 + 检查前后字符是不是数字/点。
+        /// IPv6 文档段判断要严格匹配 `2001:db8:`，不能 `StartsWith("2001:db8")`
+        /// （会把 2001:db8a::1 误判为文档保留段）。
         /// </summary>
         public static string MaskAllIps(string text)
         {
@@ -377,7 +620,7 @@ namespace V2rayNSwitch
             // 只要相邻的不是数字或点就算一个候选，再交给分类器判断。
             var sb = new StringBuilder(text.Length);
             int pos = 0;
-            foreach (Match m in Regex.Matches(text, @"(?:\d{1,3}\.){3}\d{1,3}"))
+            foreach (Match m in ReIpv4Candidate.Matches(text))
             {
                 int s0 = m.Index, e0 = m.Index + m.Length;
 
@@ -386,10 +629,17 @@ namespace V2rayNSwitch
                 if (e0 < text.Length && (char.IsDigit(text[e0]) || text[e0] == '.')) continue;
 
                 var ip = m.Value;
-                if (!LooksLikeIpv4(ip)) continue;
+                int a, b, c, d;
+                if (!ParseIpv4(ip, out a, out b, out c, out d)) continue;
                 if (IsPublicDns(ip)) continue;
-                if (IsDocReserved(ip)) continue;
-                if (IsPrivateV4(ip)) continue;
+                // RFC 5737 文档保留段（192.0.2/24、198.51.100/24、203.0.113/24）
+                if ((a == 192 && b == 0 && c == 2) ||
+                    (a == 198 && b == 51 && c == 100) ||
+                    (a == 203 && b == 0 && c == 113)) continue;
+                // 私网 / 回环 / 链路本地 / CGNAT / 多播保留
+                if (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+                    a == 127 || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127) ||
+                    a == 0 || a >= 224) continue;
 
                 sb.Append(text, pos, s0 - pos);
                 sb.Append(MaskIp(ip));
@@ -401,22 +651,25 @@ namespace V2rayNSwitch
             // IPv6（粗匹配，只处理看起来确实是地址的）
             //
             // 同样不能用 `\b`，理由同上。这里改成：匹配到候选后检查前后字符。
-            text = Regex.Replace(text, @"(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}", delegate(Match m)
+            text = ReIpv6Candidate.Replace(text, delegate(Match m)
             {
                 var ip = m.Value;
                 if (ip.IndexOf(':') < 0) return ip;
 
+                // 回环 ::1 不打码（否则变成 `:****`）
+                if (ip == "::1" || ip == "::") return ip;
+
                 // 前后紧邻是十六进制字符或冒号 → 截到了更长的串，不动
                 if (m.Index > 0)
                 {
-                    var c = text[m.Index - 1];
-                    if (Uri.IsHexDigit(c) || c == ':') return ip;
+                    var c2 = text[m.Index - 1];
+                    if (Uri.IsHexDigit(c2) || c2 == ':') return ip;
                 }
                 int e0 = m.Index + m.Length;
                 if (e0 < text.Length)
                 {
-                    var c = text[e0];
-                    if (Uri.IsHexDigit(c) || c == ':') return ip;
+                    var c2 = text[e0];
+                    if (Uri.IsHexDigit(c2) || c2 == ':') return ip;
                 }
 
                 if (IsDocReservedV6(ip)) return ip;
@@ -427,18 +680,6 @@ namespace V2rayNSwitch
             });
 
             return text;
-        }
-
-        static bool LooksLikeIpv4(string ip)
-        {
-            var p = ip.Split('.');
-            if (p.Length != 4) return false;
-            foreach (var s in p)
-            {
-                int v;
-                if (!int.TryParse(s, out v) || v < 0 || v > 255) return false;
-            }
-            return true;
         }
 
         /// <summary>公共 DNS 是产品配置，不是隐私</summary>
@@ -459,39 +700,16 @@ namespace V2rayNSwitch
             }
         }
 
-        /// <summary>RFC 5737 文档保留段</summary>
-        static bool IsDocReserved(string ip)
-        {
-            var p = ip.Split('.');
-            if (p.Length != 4) return false;
-            int a, b;
-            if (!int.TryParse(p[0], out a) || !int.TryParse(p[1], out b)) return false;
-            if (a == 192 && b == 0 && p[2] == "2") return true;
-            if (a == 198 && b == 51 && p[2] == "100") return true;
-            if (a == 203 && b == 0 && p[2] == "113") return true;
-            return false;
-        }
-
-        static bool IsPrivateV4(string ip)
-        {
-            var p = ip.Split('.');
-            int a, b;
-            if (p.Length != 4) return false;
-            if (!int.TryParse(p[0], out a) || !int.TryParse(p[1], out b)) return false;
-            if (a == 10) return true;                                  // 10/8
-            if (a == 172 && b >= 16 && b <= 31) return true;           // 172.16/12
-            if (a == 192 && b == 168) return true;                     // 192.168/16
-            if (a == 127) return true;                                 // loopback
-            if (a == 169 && b == 254) return true;                     // link-local
-            if (a == 100 && b >= 64 && b <= 127) return true;          // CGNAT 100.64/10
-            if (a == 0) return true;
-            if (a >= 224) return true;                                 // multicast / reserved
-            return false;
-        }
-
+        /// <summary>RFC 3849 文档保留段：严格判断 `2001:db8::/32`</summary>
         static bool IsDocReservedV6(string ip)
         {
-            return ip.StartsWith("2001:db8", StringComparison.OrdinalIgnoreCase);
+            // 原写法 ip.StartsWith("2001:db8") 会把 2001:db8a::1 误判为文档段
+            // （前缀匹配不看分隔）。严格匹配：等于 2001:db8 或后面紧跟冒号。
+            // 同时兼容前导零写法 2001:0db8::/32。
+            if (string.IsNullOrEmpty(ip)) return false;
+            if (ip.Equals("2001:db8", StringComparison.OrdinalIgnoreCase)) return true;
+            if (ip.StartsWith("2001:db8:", StringComparison.OrdinalIgnoreCase)) return true;
+            return ip.StartsWith("2001:0db8:", StringComparison.OrdinalIgnoreCase);
         }
     }
 }

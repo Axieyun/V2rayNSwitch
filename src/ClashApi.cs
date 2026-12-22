@@ -6,14 +6,13 @@ using System.Web.Script.Serialization;
 namespace V2rayNSwitch
 {
     /// <summary>
-    /// 给 NodeScan / Mihomo 用的「Clash API 兼容层」，内部走 velocore。
+    /// 给 NodeScan 用的「Clash API 兼容层」，内部走 velocore。
     ///
     /// ## 为什么保留 ClashApi 这个名字
     ///
-    /// NodeScan.cs（1067 行）和 Mihomo.cs（580 行）里有 20 多处调用
-    /// ClashApi.Read / Proxies / Select / GroupDelay …
+    /// NodeScan 里有 20 多处调用 ClashApi.Read / Proxies / Select / GroupDelay …
     /// 这些逻辑是通用的（节点体检、延迟排序、体检流程），
-    /// 换个内核不该重写 1600 行。
+    /// 换个内核不该重写整套体检流程。
     ///
     /// 所以这里提供**签名完全一样**的 ClashApi，内部转给 VeloApi。
     ///
@@ -128,7 +127,7 @@ namespace V2rayNSwitch
         /// <summary>内核版本（旧实现返回字符串；这里返回 "velo-0.1" 这种）</summary>
         public static string Version(Endpoint ep, int timeoutMs)
         {
-            var v = VeloApi.GetVersion();
+            var v = VeloApi.GetVersion(ep != null ? ep.Base : null);
             if (v == null) return null;
             return v.Version;
         }
@@ -136,14 +135,15 @@ namespace V2rayNSwitch
         /// <summary>当前模式（rule / direct / global）</summary>
         public static string Mode(Endpoint ep)
         {
-            var c = VeloApi.GetConfigs();
+            var c = VeloApi.GetConfigs(ep != null ? ep.Base : null);
             return c == null ? null : c.Mode;
         }
 
         /// <summary>取全部代理/组。失败返回 null。</summary>
         public static Dictionary<string, ProxyInfo> Proxies(Endpoint ep, int timeoutMs)
         {
-            var nodes = VeloApi.GetProxies();
+            var baseUrl = ep != null ? ep.Base : null;
+            var nodes = VeloApi.GetProxies(baseUrl);
             if (nodes == null || nodes.Count == 0) return null;
 
             var res = new Dictionary<string, ProxyInfo>();
@@ -157,30 +157,27 @@ namespace V2rayNSwitch
                     Delay = n.Delay
                 };
             }
-            // 组（proxy / GLOBAL）要单独查一次 —— /proxies 里组的信息不全
+            // 组（proxy / GLOBAL）要单独查一次 —— /proxies 里组的信息不全。
+            //
+            // 原来的 HistoryDelay(gname) 又在每个组上重调了一次 /proxies 全量
+            // （2 个组 × 1 次），一次 Proxies() 一共 3 次 /proxies + 2 次
+            // /proxies/{组}。其实第 146 行已经拿到 nodes 字典了，直接查就行。
             foreach (var gname in new[] { "proxy", "GLOBAL" })
             {
-                var g = VeloApi.GetGroup(gname);
+                var g = VeloApi.GetGroup(gname, baseUrl);
                 if (g == null || string.IsNullOrEmpty(g.Name)) continue;
+                VeloApi.ProxyNode gn;
+                int gDelay = (g.Type != null && nodes.TryGetValue(gname, out gn)) ? gn.Delay : -1;
                 res[gname] = new ProxyInfo
                 {
                     Name = g.Name,
                     Type = g.Type,
                     Now = g.Now,
                     All = g.All,
-                    Delay = g.Type == null ? -1 : HistoryDelay(gname)
+                    Delay = gDelay
                 };
             }
             return res;
-        }
-
-        static int HistoryDelay(string name)
-        {
-            var all = VeloApi.GetProxies();
-            if (all == null) return -1;
-            VeloApi.ProxyNode n;
-            if (all.TryGetValue(name, out n)) return n.Delay;
-            return -1;
         }
 
         // ---------------------------------------------------------------
@@ -191,7 +188,7 @@ namespace V2rayNSwitch
         public static bool Select(Endpoint ep, string group, string node)
         {
             string err;
-            return VeloApi.SelectNode(group, node, out err);
+            return VeloApi.SelectNode(group, node, ep != null ? ep.Base : null, out err);
         }
 
         /// <summary>
@@ -214,8 +211,9 @@ namespace V2rayNSwitch
         /// </summary>
         public static Dictionary<string, int> GroupDelay(Endpoint ep, string group, int timeoutMs)
         {
+            var baseUrl = ep != null ? ep.Base : null;
             var res = new Dictionary<string, int>();
-            var nodes = VeloApi.GetProxies();
+            var nodes = VeloApi.GetProxies(baseUrl);
             if (nodes != null)
             {
                 foreach (var kv in nodes)
@@ -224,12 +222,31 @@ namespace V2rayNSwitch
                 }
             }
 
-            // ---- 兜底：history 全空 → 让内核现场测整个组 ----
-            if (res.Count == 0 && !string.IsNullOrEmpty(group))
+            // ---- history 不全 → 让内核现场测整个组 ----
+            //
+            // 原来写的是 `res.Count == 0`：只要 history 里有 1 条就以为够了，
+            // 另外 146 条的延迟永远拿不到（排の最后 / 标「—」）。
+            // 改成「少于一半就现场测」（现场测值覆盖陈旧值，更准）。
+            int nodeCount = 0;
+            if (nodes != null)
+            {
+                foreach (var kv in nodes)
+                {
+                    var t = (kv.Value.Type ?? "").ToLowerInvariant();
+                    if (t == "selector" || t == "urltest" || t == "fallback" ||
+                        t == "loadbalance" || t == "relay") continue;
+                    if (kv.Key == "DIRECT" || kv.Key == "REJECT" || kv.Key == "GLOBAL" ||
+                        kv.Key == "proxy") continue;
+                    nodeCount++;
+                }
+            }
+
+            bool needProbe = res.Count == 0 || (nodeCount > 0 && res.Count * 2 < nodeCount);
+            if (needProbe && !string.IsNullOrEmpty(group))
             {
                 try
                 {
-                    var probe = VeloApi.GroupDelay(group, Math.Max(2000, timeoutMs));
+                    var probe = VeloApi.GroupDelay(group, Math.Max(2000, timeoutMs), baseUrl);
                     if (probe != null)
                     {
                         foreach (var kv in probe)

@@ -84,18 +84,34 @@ namespace V2rayNSwitch
             catch { /* 权限不足就拿不到 MainModule，正常 */ }
 
             var candidates = new List<string>();
-            foreach (var drive in new[] { @"C:\", @"D:\", @"E:\" })
+            // 盘符候选：固定 C/D/E + 当前 exe 所在盘符（去重）
+            var drives = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var exeDrive = Path.GetPathRoot(AppDomain.CurrentDomain.BaseDirectory);
+                if (!string.IsNullOrEmpty(exeDrive)) drives.Add(exeDrive);
+            }
+            catch { }
+            foreach (var d in new[] { @"C:\", @"D:\", @"E:\" })
+                drives.Add(d);
+
+            foreach (var drive in drives)
             {
                 candidates.Add(Path.Combine(drive, "v2rayN"));
                 candidates.Add(Path.Combine(drive, @"安装包\梯子"));
                 candidates.Add(Path.Combine(drive, @"Program Files\v2rayN"));
+                candidates.Add(Path.Combine(drive, @"Program Files (x86)\v2rayN"));
                 candidates.Add(Path.Combine(drive, @"v2rayN-windows-64"));
             }
             candidates.Add(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "v2rayN"));
 
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in candidates)
+            {
+                if (!seen.Add(c)) continue;
                 if (IsAppDir(c)) return c;
+            }
 
             return null;
         }
@@ -263,6 +279,15 @@ namespace V2rayNSwitch
 
                     var bak = GuiConfigPath + ".bak-v2rayNSwitch";
                     File.Copy(GuiConfigPath, bak, true);
+
+                    // 永久保留一份「改动前最原始」的备份：每次写都会覆盖 .bak，
+                    // 如果连续写两次坏配置，最初的干净备份就丢了。
+                    var orig = GuiConfigPath + ".orig-v2rayNSwitch";
+                    if (!File.Exists(orig))
+                    {
+                        try { File.Copy(GuiConfigPath, orig, false); } catch { }
+                    }
+
                     File.Replace(tmp, GuiConfigPath, null);
                     tmp = null;
                     return true;
