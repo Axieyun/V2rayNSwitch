@@ -111,6 +111,10 @@ namespace V2rayNSwitch
         ///
         /// 只存「成功的那一轮」—— cancelled / 失败的不覆盖旧报告
         /// （否则用户点了取消就丢掉了上次的好结果）。
+        ///
+        /// ⚠ 2026-12-23：原来只判 !r.Ok，而 r.Ok = Ranked.Count > 0 ——
+        /// 取消时已经测出 15 条，Ranked 非空 → Ok=true → 把上一轮 34 条的好报告
+        /// 覆盖成了「已取消 · 15 条」。取消的那轮**不能存**。
         /// </summary>
         public static bool Save(NodeScan.Result r, out string error)
         {
@@ -118,6 +122,16 @@ namespace V2rayNSwitch
             if (r == null || !r.Ok)
             {
                 error = "结果不完整，没保存";
+                return false;
+            }
+            if (r.Cancelled)
+            {
+                error = "体检被取消，没有保存（保留上一次的完整报告）";
+                return false;
+            }
+            if (r.CoreDied)
+            {
+                error = "体检停在半路（内核崩了），没有保存（保留上一次的完整报告）";
                 return false;
             }
 

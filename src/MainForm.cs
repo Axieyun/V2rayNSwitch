@@ -740,6 +740,29 @@ namespace V2rayNSwitch
             _beatBusy = true;
             try
             {
+                // ---- 内核还活着吗？----
+                //
+                // v2rayN 不会自己重启崩溃的 velocore（日志明说「请手动重启」）——
+                // 内核没了以后：状态栏一片「未知」、出口 IP 卡在旧值、节点体检
+                // 刷一屏「切换失败」。所以这里每拍先看一眼进程在不在：
+                // 没了 + v2rayN 还在 → 直接用原命令行拉回来（见 VeloCore.cs）。
+                if (Core.AutoRestartCore && !VeloCore.IsRunning() && VeloCore.V2rayNRunning())
+                {
+                    var log = new List<string>();
+                    var restarted = await Task.Run(() => VeloCore.TryRestart(m => log.Add(m)));
+                    if (log.Count > 0)
+                    {
+                        Log("", Skin.Cur.TextMuted);
+                        Log("[" + DateTime.Now.ToString("HH:mm:ss") + "] 内核崩了 —— 自动重启", Skin.Cur.Warning);
+                        foreach (var ln in log) Log("  " + ln, Skin.Cur.TextSecondary);
+                    }
+                    if (restarted)
+                    {
+                        Log("  ✓ 内核已自动恢复。请确认节点/模式（刚从崩溃里回来）", Skin.Cur.Success);
+                        await RefreshStatusAsync(false);
+                    }
+                }
+
                 // 本地配置：每拍都刷（读盘和枚举网卡在线程池里，不卡界面）
                 await RefreshStatusAsync(false);
 
@@ -1640,6 +1663,12 @@ namespace V2rayNSwitch
                 {
                     LogErr("体检没成功：" + result.Error);
                     return;
+                }
+                if (result.CoreDied)
+                {
+                    LogWarn("  [!] 体检途中 velocore 内核崩了（/version 连不上），自动重启也没能拉回来。");
+                    LogWarn("      上面「切换失败」的那些不是节点坏，是内核没了 —— 到 v2rayN 里");
+                    LogWarn("      手动重启一次内核（托盘右键 → 重启服务），再跑一次体检即可。");
                 }
 
                 Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("节点", 26) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 12) + "出口属性",

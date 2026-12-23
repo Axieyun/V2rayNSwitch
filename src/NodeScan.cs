@@ -278,6 +278,17 @@ namespace V2rayNSwitch
             public bool NeedEnable;
             public bool Cancelled;
 
+            /// <summary>
+            /// 体检途中 velocore 内核崩了（0xC0000005 那种）。
+            ///
+            /// 2026-12-23 实测：切到某条 MASQUE 节点时内核 ACCESS_VIOLATION 崩掉，
+            /// 之后每条 PUT /proxies/proxy 都「切换失败」—— 连着 21 条刷
+            /// 「切换失败」，看起来像 21 条节点全坏，其实内核没了
+            /// （v2rayN 过几分钟才自己拉回来）。所以 Select 失败时探一下 /version：
+            /// 连不上 = 内核没了 → 立刻停手，别再刷一屏「切换失败」。
+            /// </summary>
+            public bool CoreDied;
+
             public string Group = "";
             public string Mode = "";
             public string OriginalNode = "";
@@ -466,7 +477,37 @@ namespace V2rayNSwitch
                         if (row.Ok)
                             riskQueue.Add(new RiskItem { Row = row, Idx = idx, Total = candidates.Count });
                         else
+                        {
                             Report(log, row, idx, candidates.Count);
+                            // 「切换失败」先别急着归罪于这条节点：可能是内核崩了。
+                            // 探一下 /version —— 连不上就是内核没了。v2rayN 自己不会
+                            // 重启它（日志说「请手动重启」），所以这里替它拉回来，
+                            // 拉起来后这条节点再测一遍（内核重启后切换应该就正常了）。
+                            if (row.Note == "切换失败" && !VeloApi.Alive())
+                            {
+                                log("内核 velocore 已经不在（/version 连不上）—— 正在重启它…");
+                                string restartLog = null;
+                                bool back = VeloCore.TryRestart(m => restartLog = (restartLog == null ? m : restartLog + " | " + m));
+                                if (log != null && restartLog != null) log("  " + restartLog);
+
+                                if (back)
+                                {
+                                    log("  内核已重启 —— 这条节点重测一次");
+                                    row = TestOneFast(ep, group, node, delay, log, idx, candidates.Count);
+                                    // 用新的 row 替换刚才那条失败记录
+                                    r.Rows[r.Rows.Count - 1] = row;
+                                    if (row.Ok)
+                                    {
+                                        riskQueue.Add(new RiskItem { Row = row, Idx = idx, Total = candidates.Count });
+                                        continue;
+                                    }
+                                }
+
+                                r.CoreDied = true;
+                                log("内核重启失败 —— 停止体检（" + node + " 那条也不是节点坏）。");
+                                break;
+                            }
+                        }
                     }
                 }
                 finally
@@ -1060,6 +1101,13 @@ namespace V2rayNSwitch
             sb.AppendLine("  原节点    " + (string.IsNullOrEmpty(r.OriginalNode) ? "(未知)" : r.OriginalNode));
             sb.AppendLine("  耗时      " + (r.ElapsedMs / 1000.0).ToString("0.0") + " 秒" +
                           (r.Cancelled ? "（已取消）" : ""));
+            if (r.CoreDied)
+            {
+                sb.AppendLine();
+                sb.AppendLine("  [!] 体检途中 velocore 内核崩了（/version 连不上），自动重启也没能拉回来。");
+                sb.AppendLine("      「切换失败」的那些不是节点坏，是内核没了 —— 到 v2rayN 里手动");
+                sb.AppendLine("      重启一次内核（托盘右键 → 重启服务），再跑一次体检即可。");
+            }
             sb.AppendLine();
 
             // 表头

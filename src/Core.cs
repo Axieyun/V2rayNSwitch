@@ -329,6 +329,20 @@ namespace V2rayNSwitch
         public static string ThemeName = "dark";
 
         /// <summary>
+        /// v2rayN 的 ctl 命名管道名（v2rayn-velo-&lt;hash&gt;）—— 内核崩了重启时
+        /// 要原样带回去（v2rayN 的 GUI 靠这个管道跟内核说话）。
+        /// 记住一次，下次 v2rayN 重启管道通常还是同一个。
+        /// </summary>
+        public static string VeloCtlPipe = "";
+
+        /// <summary>
+        /// 内核崩了自动拉回来（默认开）。
+        /// v2rayN 自己不会自动重启内核（日志里明说「请手动重启」）——
+        /// 我们检测到 velocore 没了就替它拉起来，见 VeloCore.cs。
+        /// </summary>
+        public static bool AutoRestartCore = true;
+
+        /// <summary>
         /// 改完配置后不重启 Clash（默认开）。
         ///
         /// ## 为什么默认改成 true
@@ -535,6 +549,10 @@ namespace V2rayNSwitch
                     }
                     else if (k == "skip_restart")
                         SkipRestart = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "velo_ctl_pipe")
+                        VeloCtlPipe = v;
+                    else if (k == "auto_restart_core")
+                        AutoRestartCore = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 }
             }
             catch { }
@@ -560,6 +578,8 @@ namespace V2rayNSwitch
                 sb.AppendLine("watch_interval=" + WatchIntervalIndex);
                 sb.AppendLine("theme=" + ThemeName);
                 sb.AppendLine("skip_restart=" + (SkipRestart ? "1" : "0"));
+                sb.AppendLine("velo_ctl_pipe=" + VeloCtlPipe);
+                sb.AppendLine("auto_restart_core=" + (AutoRestartCore ? "1" : "0"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
                 return true;
             }
