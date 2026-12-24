@@ -56,6 +56,10 @@ namespace V2rayNSwitch
             public string Attr = "";      // 出口属性文本（"干净住宅" / "机房·黑名单"）
             public int Google;            // 0 未测 / 1 通 / 2 拦
             public string Note = "";
+            /// <summary>Claude 信任分（ip.net.coffee 的 trust_score，-1 = 无数据）</summary>
+            public int Trust = -1;
+            /// <summary>人机流量：人类访客占比（0..100，-1 = 无数据）</summary>
+            public double Human = -1;
         }
 
         public class Report
@@ -173,6 +177,8 @@ namespace V2rayNSwitch
                     sb.Append("\"delayMs\":").Append(row.DelayMs).Append(",");
                     sb.Append("\"level\":").Append(row.Level).Append(",");
                     sb.Append("\"google\":").Append(row.Google).Append(",");
+                    sb.Append("\"trust\":").Append(row.TrustScore).Append(",");
+                    sb.Append("\"human\":").Append(row.Local != null ? row.Local.HumanRatio.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) : "-1").Append(",");
                     sb.Append("\"attr\":").Append(J(row.AttrText())).Append(",");
                     sb.Append("\"note\":").Append(J(row.Note));
                     sb.Append("}");
@@ -239,6 +245,15 @@ namespace V2rayNSwitch
                         row.DelayMs = V2Config.GetInt(rd, "delayMs", -1);
                         row.Level = V2Config.GetInt(rd, "level", -1);
                         row.Google = V2Config.GetInt(rd, "google", 0);
+                        row.Trust = V2Config.GetInt(rd, "trust", -1);
+                        {
+                            var hv = V2Config.GetStr(rd, "human", "");
+                            double hv2;
+                            if (!string.IsNullOrEmpty(hv) && double.TryParse(hv,
+                                System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out hv2))
+                                row.Human = hv2;
+                        }
                         row.Attr = V2Config.GetStr(rd, "attr", "");
                         row.Note = V2Config.GetStr(rd, "note", "");
                         rep.Rows.Add(row);
@@ -303,8 +318,8 @@ namespace V2rayNSwitch
                 sb.AppendLine("  当时节点  " + rep.Original);
             sb.AppendLine();
 
-            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  出口属性");
-            sb.AppendLine("  " + new string('-', 100));
+            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  信誉  人机  出口属性");
+            sb.AppendLine("  " + new string('-', 112));
 
             int i = 0;
             foreach (var row in rep.Rows)
@@ -317,6 +332,8 @@ namespace V2rayNSwitch
                               Util.PadVisual(row.Ip, 17) + Util.PadVisual(Util.FitVisual(loc, 11), 12) +
                               Util.PadVisual(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
                               Util.PadVisual(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
+                              Util.PadVisual(row.Trust >= 0 ? row.Trust.ToString() : "—", 6) +
+                              Util.PadVisual(row.Human >= 0 ? row.Human.ToString("0") + "%" : "—", 5) +
                               row.Attr);
             }
 

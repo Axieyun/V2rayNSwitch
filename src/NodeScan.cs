@@ -268,6 +268,61 @@ namespace V2rayNSwitch
                 if (!string.IsNullOrEmpty(Country)) return Country;
                 return "";
             }
+
+            // ---- Claude AI 信任评分（Trust Score）----
+            // 取自 Local（IpRisk.Profile.TrustScore，即 ip.net.coffee 的 trust_score）。
+
+            /// <summary>Claude 信任分（-1 = 没有数据）。Local 没有就从 Sa 拿（Scamalytics 没这个字段，恒 -1）</summary>
+            public int TrustScore
+            {
+                get { return Local != null ? Local.TrustScore : -1; }
+            }
+
+            /// <summary>信任分文字，如 "100 极度纯净"；没有数据返回 ""</summary>
+            public string TrustText()
+            {
+                var t = TrustScore;
+                if (t < 0) return "";
+                var label = t >= 95 ? "极度纯净" : t >= 80 ? "纯净" : t >= 50 ? "良好" : t >= 25 ? "中性" : "可疑";
+                return t + " " + label;
+            }
+
+            /// <summary>表格里的一列：信任分 + 受限地区提示</summary>
+            public string TrustCell()
+            {
+                var t = TrustScore;
+                if (t < 0) return "—";
+                var s = t.ToString();
+                if (Local != null && !string.IsNullOrEmpty(Local.ClaudeRestrictedName()))
+                    s += "⚠";
+                return s;
+            }
+
+            // ---- 人机流量（Human / Bot traffic）----
+            // 取自 Local（IpRisk.Profile.HumanRatio，ip.net.coffee 的 Radar 统计
+            // 再按本 IP 风险修正）。-1 = 没有数据。
+
+            /// <summary>人类访客占比（0..100）；-1 = 未知</summary>
+            public double HumanRatio
+            {
+                get { return Local != null ? Local.HumanRatio : -1; }
+            }
+
+            /// <summary>人机流量文字，如 "84% 人类偏多"；没有数据返回 ""</summary>
+            public string HumanText()
+            {
+                if (HumanRatio < 0) return "";
+                var label = HumanRatio >= 55 ? "人类偏多"
+                    : HumanRatio >= 40 ? "人机混合" : "机器偏多";
+                return HumanRatio.ToString("0.#") + "% " + label;
+            }
+
+            /// <summary>表格里的一列：人类占比（"84%"），没有数据 "—"</summary>
+            public string HumanCell()
+            {
+                if (HumanRatio < 0) return "—";
+                return HumanRatio.ToString("0") + "%";
+            }
         }
 
         public class Result
@@ -1111,8 +1166,8 @@ namespace V2rayNSwitch
             sb.AppendLine();
 
             // 表头
-            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  出口属性");
-            sb.AppendLine("  " + new string('-', 100));
+            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  信誉  人机  出口属性");
+            sb.AppendLine("  " + new string('-', 112));
 
             int i = 0;
             foreach (var row in r.Ranked)
@@ -1122,6 +1177,8 @@ namespace V2rayNSwitch
                               Util.PadVisual(row.Ip, 17) + Util.PadVisual(Util.FitVisual(row.LocText(), 11), 12) +
                               Util.PadVisual(row.DelayMs > 0 ? row.DelayMs + "ms" : "—", 7) +
                               Util.PadVisual(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
+                              Util.PadVisual(row.TrustCell(), 6) +
+                              Util.PadVisual(row.HumanCell(), 5) +
                               row.AttrText());
             }
 

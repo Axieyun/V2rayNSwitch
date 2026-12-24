@@ -58,6 +58,8 @@ namespace V2rayNSwitch
             tr("after RefreshStatus");
             RefreshIpv6Label();
             tr("after RefreshIpv6Label");
+            RefreshCodexLabel();
+            tr("after RefreshCodexLabel");
 
             // 初始化用户意图。
             //
@@ -586,7 +588,15 @@ namespace V2rayNSwitch
         /// </summary>
         async Task RefreshStatusAsync(bool withExit)
         {
-            if (_statusReading) return;      // 上一轮还没回来，跳过这一拍
+            if (_statusReading)
+            {
+                // 上一轮还没回来 —— 心跳那拍跳过无所谓，但**用户点「刷新状态」
+                // 不能被静默丢掉**（心跳每 4 秒来一次，读盘要 200ms +，点中的
+                // 概率不低；用户会觉得「点了没反应」）。记一个 pending 让
+                // finally 里补跑一次。
+                if (withExit) _refreshPending = true;
+                return;
+            }
             _statusReading = true;
             try
             {
@@ -682,8 +692,16 @@ namespace V2rayNSwitch
             finally
             {
                 _statusReading = false;
+                if (_refreshPending)
+                {
+                    _refreshPending = false;
+                    var ignored = RefreshStatusAsync(true);
+                }
             }
         }
+
+        /// <summary>心跳那拍在读状态时，用户点了「刷新状态」——记下来，读完补跑一次。</summary>
+        bool _refreshPending;
 
         // =====================================================================
         // 心跳刷新
@@ -707,6 +725,18 @@ namespace V2rayNSwitch
         System.Windows.Forms.Timer _beatTimer;
         bool _beatBusy;
         int _beatCount;
+
+        /// <summary>
+        /// 「内核不见了」已经连续多少拍（每拍 4 秒）。见 HeartbeatAsync 的宽限逻辑。
+        ///
+        /// 2026-12-23 事故：v2rayN 刚启动、它的内核还没起来那 1~3 秒里，
+        /// 心跳看到「没有 velocore」就抢先兜底起了一个 —— 把 30808 占了，
+        /// v2rayN 自己的内核起不来（port already in use），换到 30818 另起。
+        /// 于是双内核双 TUN，流量走旧核 → 切节点没效果、出口 IP 不变。
+        ///
+        /// 现在内核没了要等满 3 拍（12 秒）才动手，而且只走 UIA 点「重启服务」。
+        /// </summary>
+        int _coreMissingTicks;
 
         /// <summary>上一次成功读到的出口 IP，用来判断「换节点了」</summary>
         string _lastExitKey;
@@ -744,27 +774,42 @@ namespace V2rayNSwitch
                 //
                 // v2rayN 不会自己重启崩溃的 velocore（日志明说「请手动重启」）——
                 // 内核没了以后：状态栏一片「未知」、出口 IP 卡在旧值、节点体检
-                // 刷一屏「切换失败」。所以这里每拍先看一眼进程在不在：
-                // 没了 + v2rayN 还在 → 直接用原命令行拉回来（见 VeloCore.cs）。
-                if (Core.AutoRestartCore && !VeloCore.IsRunning() && VeloCore.V2rayNRunning())
+                // 刷一屏「切换失败」。
+                //
+                // 还有一种更隐蔽的坏状态（2026-12-23 事故）：**两个内核同时活着**
+                //  —— v2rayN 那个 + 之前兜底直启留下的孤儿。各占一块 TUN 网卡，
+                //  流量走孤儿那个（旧节点）→ 在 v2rayN 里切节点完全没效果，
+                //  出口 IP 永远不变。所以这里用 Count() 看数量，≥2 也要处理。
+                //
+                // 还要给「v2rayN 正在启动」留宽限：内核没了要连续 3 拍（12 秒）
+                // 才算真的崩了 —— 否则会撞上 v2rayN 刚拉起内核那一瞬，
+                // 抢先占端口（事故就是这么发生的）。
+                if (Core.AutoRestartCore && VeloCore.V2rayNRunning())
                 {
-                    var log = new List<string>();
-                    var restarted = await Task.Run(() => VeloCore.TryRestart(m => log.Add(m)));
-                    if (log.Count > 0)
+                    int n0 = VeloCore.Count();
+                    if (n0 == 0)
                     {
-                        Log("", Skin.Cur.TextMuted);
-                        Log("[" + DateTime.Now.ToString("HH:mm:ss") + "] 内核崩了 —— 自动重启", Skin.Cur.Warning);
-                        foreach (var ln in log) Log("  " + ln, Skin.Cur.TextSecondary);
+                        _coreMissingTicks++;
+                        if (_coreMissingTicks >= 3)
+                        {
+                            _coreMissingTicks = 0;
+                            await AutoHealCoreAsync(0);
+                        }
                     }
-                    if (restarted)
+                    else
                     {
-                        Log("  ✓ 内核已自动恢复。请确认节点/模式（刚从崩溃里回来）", Skin.Cur.Success);
-                        await RefreshStatusAsync(false);
+                        _coreMissingTicks = 0;
+                        if (n0 > 1) await AutoHealCoreAsync(n0);
                     }
+                }
+                else
+                {
+                    _coreMissingTicks = 0;
                 }
 
                 // 本地配置：每拍都刷（读盘和枚举网卡在线程池里，不卡界面）
                 await RefreshStatusAsync(false);
+                RefreshCodexLabel();
 
                 // 出口 IP：降频到约 12 秒
                 _beatCount++;
@@ -777,6 +822,29 @@ namespace V2rayNSwitch
         }
 
         /// <summary>
+        /// 自动修内核（调用方已判过：n0==0 崩了，或 n0&gt;1 有孤儿）。
+        /// n0==0 → UIA 点 v2rayN「重启服务」；n0&gt;1 → 先清孤儿（保留 v2rayN 那个）。
+        /// </summary>
+        async Task AutoHealCoreAsync(int n0)
+        {
+            var log = new List<string>();
+            var restarted = await Task.Run(() => VeloCore.TryRestart(m => log.Add(m)));
+            if (log.Count > 0)
+            {
+                Log("", Skin.Cur.TextMuted);
+                Log("[" + DateTime.Now.ToString("HH:mm:ss") + "] "
+                    + (n0 == 0 ? "内核崩了 —— 自动重启" : "发现 " + n0 + " 个内核（孤儿抢 TUN）—— 清理"),
+                    Skin.Cur.Warning);
+                foreach (var ln in log) Log("  " + ln, Skin.Cur.TextSecondary);
+            }
+            if (restarted)
+            {
+                Log("  ✓ 内核已自动恢复。请确认节点/模式（刚从崩溃里回来）", Skin.Cur.Success);
+                await RefreshStatusAsync(false);
+            }
+        }
+
+        /// <summary>
         /// 静默刷新出口 IP。
         ///
         /// 和 RefreshExitAsync 的区别：
@@ -785,6 +853,7 @@ namespace V2rayNSwitch
         /// </summary>
         async Task BeatExitAsync()
         {
+            int myGen = ++_exitQueryGen;
             var manual = _txtCountry.Text.Trim();
             ExitInfo r = null;
             string err = null;
@@ -800,6 +869,7 @@ namespace V2rayNSwitch
             }
 
             if (IsDisposed || Disposing) return;
+            if (myGen != _exitQueryGen) return;   // 有更新的一次查询（手动刷新）在跑，别覆盖它
 
             var newKey = (err ?? "") + "|" +
                          (r == null ? "" : (r.Ip + "|" + r.Country + "|" + r.City + "|" + (r.Ok ? "1" : "0")));
@@ -821,23 +891,35 @@ namespace V2rayNSwitch
             }
         }
 
+        /// <summary>
+        /// 出口查询的代次。每次发起新查询 +1；查询回来时代次不是最新的就丢弃 ——
+        /// 否则「先点一次刷新（慢查询）→ 切节点 → 再点刷新」时，先发出的那次
+        /// 旧结果会后到、把新结果盖回旧 IP（看起来就是「切了节点出口 IP 没变」）。
+        /// </summary>
+        int _exitQueryGen;
+
         async Task RefreshExitAsync()
         {
+            int myGen = ++_exitQueryGen;
             _exit = null;
             _exitError = null;
             RenderExit();
 
             var manual = _txtCountry.Text.Trim();
+            ExitInfo r = null;
+            string qerr = null;
             try
             {
-                var r = await Task.Run(() =>
+                r = await Task.Run(() =>
                     Core.GetExitInfo(null, string.IsNullOrEmpty(manual) ? null : manual));
-                _exit = r;
             }
             catch (Exception ex)
             {
-                _exitError = "查询失败: " + ex.Message;
+                qerr = "查询失败: " + ex.Message;
             }
+            if (myGen != _exitQueryGen) return;   // 被更新的一次查询取代了
+            if (qerr != null) _exitError = qerr;
+            else _exit = r;
             RenderExit();
             RunDiagnosis();
         }
@@ -1398,6 +1480,103 @@ namespace V2rayNSwitch
                 _btnClaudeExit.Enabled = true;
             }
         }
+
+        /// <summary>
+        /// 刷新「Codex 环境」按钮的状态小字（读 guiNConfig，很快，不碰网络）。
+        ///
+        /// 状态原来放在一行单独的 label 上（在 IPv6 下方那一横排），
+        /// 现在 Codex 环境变成第一个大按钮组里的第 3 个按钮 ——
+        /// 状态就画在按钮的副标题（FlatButton.SubText）上，一眼就能看到。
+        /// </summary>
+        void RefreshCodexLabel()
+        {
+            if (_btnCodexSetup == null) return;
+            var fb = _btnCodexSetup as FlatButton;
+            if (fb == null) return;
+            try
+            {
+                var s = CodexEnv.Inspect();
+                if (s.AllOk)
+                {
+                    fb.SubText = "已配好";
+                    fb.SubColor = Color.FromArgb(200, 190, 255, 220);
+                }
+                else if (s.Fingerprint || s.BlockQuic || s.OpenAiRules || s.SplitDns)
+                {
+                    fb.SubText = "部分已配 · 点击补全";
+                    fb.SubColor = Color.FromArgb(220, 255, 226, 150);
+                }
+                else
+                {
+                    fb.SubText = "未配置 · 点击设置";
+                    fb.SubColor = Color.FromArgb(200, 230, 230, 230);
+                }
+            }
+            catch
+            {
+                fb.SubText = "（读取失败）";
+                fb.SubColor = Color.FromArgb(200, 255, 180, 180);
+            }
+        }
+
+        /// <summary>
+        /// 一键设置 Codex 使用环境。
+        ///
+        /// 会停掉 v2rayN 再拉起来（配置要完整重启才重新生成 config.json）。
+        /// 所以先弹一个确认框 —— 别让用户正在用的时候被无提示断线。
+        /// </summary>
+        async Task RunCodexSetupAsync()
+        {
+            if (_switching || _diagnosing || !_btnDnsLeak.Enabled)
+            {
+                LogWarn("已有切换或检测在运行，请稍后再试。");
+                return;
+            }
+
+            var r = MessageBox.Show(
+                "一键设置 Codex 使用环境会：\n\n" +
+                "  · 停掉 v2rayN 再重新启动（会断当前连接几秒）\n" +
+                "  · 写 TLS 指纹 chrome / 拦 QUIC / OpenAI 分流 / 分路 DNS / 禁 IPv6\n" +
+                "  · 以管理员身份运行时，顺手关掉物理网卡的 IPv6\n\n" +
+                "不会改节点订阅、不改你选的节点。\n" +
+                "继续吗？",
+                "一键设置 Codex 环境", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return;
+
+            _btnCodexSetup.Enabled = false;
+            _btnCodexSetup.Text = "设置中…";
+            Log("", Skin.Cur.TextMuted);
+            try
+            {
+                bool ok = false;
+                await Task.Run(delegate
+                {
+                    ok = CodexEnv.Apply(delegate(string m)
+                    {
+                        Log("  " + m, Skin.Cur.TextSecondary);
+                    });
+                });
+
+                // 内核基址可能随重启变了，重新发现一下控制接口
+                try { Core.Initialize(); } catch { }
+                await RefreshStatusAsync(false);
+                RefreshIpv6Label();
+                RefreshCodexLabel();
+
+                if (ok) LogOk("Codex 环境已生效");
+                else LogWarn("Codex 环境没完全生效 —— 看上面的 ✗ 行");
+            }
+            catch (Exception ex)
+            {
+                LogErr("一键设置失败: " + ex.Message);
+            }
+            finally
+            {
+                _btnCodexSetup.Enabled = true;
+                _btnCodexSetup.Text = "Codex 环境";
+            }
+        }
+
         async Task RunIpRiskAsync()
         {
             Log("", Skin.Cur.TextMuted);
@@ -1492,6 +1671,21 @@ namespace V2rayNSwitch
                 if (!string.IsNullOrEmpty(verdict))
                     Log("  家宽判定  " + verdict,
                         verdict.StartsWith("⚠") ? Skin.Cur.Warning : Skin.Cur.TextSecondary);
+                var trustLine = prof.TrustLine();
+                if (!string.IsNullOrEmpty(trustLine))
+                {
+                    var trustColor = prof.TrustScore >= 80 ? Skin.Cur.Success
+                        : (prof.TrustScore >= 50 ? Skin.Cur.TextSecondary
+                        : prof.TrustScore >= 25 ? Skin.Cur.Warning : Skin.Cur.Danger);
+                    Log("  " + trustLine, trustColor);
+                }
+                var humanLine = prof.HumanLine();
+                if (!string.IsNullOrEmpty(humanLine))
+                {
+                    var hc = prof.HumanRatio >= 55 ? Skin.Cur.Success
+                        : (prof.HumanRatio >= 40 ? Skin.Cur.Warning : Skin.Cur.Danger);
+                    Log("  " + humanLine, hc);
+                }
                 if (!string.IsNullOrEmpty(prof.Isp) && prof.Isp != prof.AsOrg)
                     Log("  ISP       " + prof.Isp, Skin.Cur.TextSecondary);
                 if (!string.IsNullOrEmpty(prof.Rdns))
@@ -1671,9 +1865,9 @@ namespace V2rayNSwitch
                     LogWarn("      手动重启一次内核（托盘右键 → 重启服务），再跑一次体检即可。");
                 }
 
-                Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("节点", 26) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 12) + "出口属性",
+                Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("节点", 26) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 12) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + "出口属性",
                     Skin.Cur.TextMuted);
-                Log("  " + new string('-', 78), Skin.Cur.Bg4);
+                Log("  " + new string('-', 89), Skin.Cur.Bg4);
                 int i = 0;
                 foreach (var row in result.Ranked)
                 {
@@ -1681,7 +1875,8 @@ namespace V2rayNSwitch
                     var color = row.Level >= 2 ? Skin.Cur.Danger
                         : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
                     Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 26) + Util.PadVisual(row.Ip, 17) +
-                        Util.PadVisual(row.LocText(), 12) + row.AttrText(), color);
+                        Util.PadVisual(row.LocText(), 12) + Util.PadVisual(row.TrustCell(), 6) +
+                        Util.PadVisual(row.HumanCell(), 5) + row.AttrText(), color);
                 }
 
                 var failed = result.Rows.Where(x => !x.Ok).ToList();
@@ -1798,16 +1993,17 @@ namespace V2rayNSwitch
             var result = NodeScan.FromRows(_recRows);
 
             int i = 0;
-            Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("记录", 8) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 11) + "出口属性",
+            Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("记录", 8) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 11) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + "出口属性",
                 Skin.Cur.TextMuted);
-            Log("  " + new string('-', 70), Skin.Cur.Bg4);
+            Log("  " + new string('-', 81), Skin.Cur.Bg4);
             foreach (var row in result.Ranked)
             {
                 i++;
                 var color = row.Level >= 2 ? Skin.Cur.Danger
                     : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
                 Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 8) + Util.PadVisual(row.Ip, 17) +
-                    Util.PadVisual(row.LocText(), 11) + row.AttrText(), color);
+                    Util.PadVisual(row.LocText(), 11) + Util.PadVisual(row.TrustCell(), 6) +
+                    Util.PadVisual(row.HumanCell(), 5) + row.AttrText(), color);
             }
 
             Log("", Skin.Cur.TextMuted);

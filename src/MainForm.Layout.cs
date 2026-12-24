@@ -20,6 +20,8 @@ namespace V2rayNSwitch
         Button _btnScanReport;
         Button _btnClaudeExit;
         Button _btnV6Off, _btnV6On, _btnV6Doc;
+        Button _btnCodexDoc;
+        FlatButton _btnCodexSetup;
         Label _lblV6;
         Badge _badgeTun, _badgeDns;
         TrayIcon _tray;
@@ -397,20 +399,50 @@ namespace V2rayNSwitch
             _btnLocal.Click += async (s, e) => await RunSwitchAsync(SwitchMode.Local);
             sec.Controls.Add(_btnLocal);
 
-            int rx = Metrics.Padding + (bigW + Metrics.Gap) * 2;
-            _btnRefresh = UI.Button("刷新状态", rx, y, 110, Metrics.BigButtonHeight);
+            // ---- Codex 环境（第 3 个主按钮，紧挨「本地直连模式」）----
+            // 原来它单独占一横排（在 IPv6 下面），既占高度又不像主操作。
+            // 挪过来和两个模式按钮并排：一键把「Codex 稳定使用指南」里能自动化的项
+            // 写进 v2rayN（TLS 指纹 chrome / 拦 QUIC / OpenAI 分流 / 分路 DNS / 禁 IPv6），
+            // 会停一下 v2rayN 再拉起来（改 guiNConfig 后只有完整重启才会重新生成 config.json）。
+            // 状态用按钮下面那行小字显示（FlatButton 的 SubText）。
+            _btnCodexSetup = new FlatButton(
+                Color.FromArgb(122, 86, 182), Color.FromArgb(140, 104, 204), Color.FromArgb(96, 66, 150))
+            {
+                Text = "Codex 环境",
+                Location = new Point(Metrics.Padding + (bigW + Metrics.Gap) * 2, y),
+                Size = new Size(bigW, Metrics.BigButtonHeight),
+                Font = Fonts.BigButton,
+            };
+            _btnCodexSetup.Click += async (s, e) => await RunCodexSetupAsync();
+            sec.Controls.Add(_btnCodexSetup);
+
+            // ---- 工具按钮（刷新状态 / 打开配置目录）----
+            // 原来贴在第一排大按钮右侧；那个位置现在给了 Codex 环境。
+            // 两个按钮在构造时建好，具体位置在下面「工具行」里定（cxY）。
+            _btnRefresh = UI.Button("刷新状态", Metrics.Padding, 0, 110, 24);
             _btnRefresh.Click += (s, e) => RefreshStatus();
             sec.Controls.Add(_btnRefresh);
 
-            _btnOpenDir = UI.Button("打开配置目录", rx + 118, y, 110, Metrics.BigButtonHeight);
+            _btnOpenDir = UI.Button("打开配置目录", Metrics.Padding + 118, 0, 110, 24);
             _btnOpenDir.Click += (s, e) => OpenConfigDir();
             sec.Controls.Add(_btnOpenDir);
+
+            // ---- Codex 指南入口 ----
+            // 放在下面的「工具行」里（第一排已经排满 3 个大按钮）——
+            // 最小窗口宽（900）时第一排 3×250 + 间距 16 + Padding 14 = 780，
+            // 再塞一个 140 宽的按钮会顶到面板右边缘被裁掉。
+            _btnCodexDoc = UI.Button("Codex 指南（11 项）", 0, 0, 140, 24);
+            _btnCodexDoc.BackColor = Skin.Cur.InfoDim;
+            _btnCodexDoc.ForeColor = Skin.Cur.Info;
+            _btnCodexDoc.Click += (s, e) => CodexDoc.Show(this);
+            sec.Controls.Add(_btnCodexDoc);
 
             // 模式说明
             int hintY = y + Metrics.BigButtonHeight + 2;
             sec.Controls.Add(Hint("零国内 DNS + TUN/gvisor + 时区语言对齐", Metrics.Padding, hintY, bigW));
             sec.Controls.Add(Hint("国内 DNS + 北京时区 + 浏览器中文", Metrics.Padding + bigW + Metrics.Gap, hintY, bigW));
-
+            sec.Controls.Add(Hint("TLS指纹·拦QUIC·分流OpenAI·分路DNS·禁IPv6",
+                Metrics.Padding + (bigW + Metrics.Gap) * 2, hintY, bigW));
             // 选项行
             int optY = hintY + 22;
             _chkTz = UI.Check("不改系统时区", Metrics.Padding, optY, 130);
@@ -617,6 +649,20 @@ namespace V2rayNSwitch
             _lblV6Hint = Hint("只关物理网卡，v2rayN 的 TUN 不动",
                 Metrics.Padding + 542, v6Y + 4, 200);
             sec.Controls.Add(_lblV6Hint);
+
+            // ---- 工具行 ----
+            // 原来这里是「Codex 环境」那一行（Codex 已挪到第一排第 3 个主按钮）。
+            // 腾出来的这一行放「刷新状态」「打开配置目录」「Codex 指南」三条小按钮 ——
+            // 前两个原来贴在第一个大按钮组的右边，位置被 Codex 占了。
+            var cxY = v6Y + 30;
+            sec.Controls.Add(UI.Caption("工具", Metrics.Padding, cxY + 4, 60));
+
+            _btnRefresh.Location = new Point(Metrics.Padding + 62, cxY);
+            _btnRefresh.Size = new Size(110, 24);
+            _btnOpenDir.Location = new Point(Metrics.Padding + 180, cxY);
+            _btnOpenDir.Size = new Size(110, 24);
+            _btnCodexDoc.Location = new Point(Metrics.Padding + 298, cxY);
+            _btnCodexDoc.Size = new Size(140, 24);
 
             // 操作区高度已由 Metrics.ActionSectionH 统一给，这里不再二次改尺寸。
             // （原来有两行互相覆盖：先设 312 又设 282，纯属历史遗留）

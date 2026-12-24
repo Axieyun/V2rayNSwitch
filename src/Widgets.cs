@@ -155,6 +155,54 @@ namespace V2rayNSwitch
         Color? _feedback;
 
         /// <summary>
+        /// 副标题（小字）—— 显示在按钮文字下方，用来塞一句状态
+        /// （Codex 环境按钮：「已配好」/「部分已配」/「未配置」）。
+        /// 空 = 不画。
+        /// </summary>
+        string _sub = "";
+        Color _subColor = Color.FromArgb(190, 230, 240, 255);
+        Font _subFont;
+
+        public string SubText
+        {
+            get { return _sub; }
+            set
+            {
+                var v = value ?? "";
+                if (_sub == v) return;
+                _sub = v;
+                Invalidate();
+            }
+        }
+
+        public Color SubColor
+        {
+            get { return _subColor; }
+            set { _subColor = value; Invalidate(); }
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            if (_subFont != null)
+            {
+                try { _subFont.Dispose(); } catch { }
+                _subFont = null;
+            }
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _subFont != null)
+            {
+                try { _subFont.Dispose(); } catch { }
+                _subFont = null;
+            }
+            base.Dispose(disposing);
+        }
+
+        /// <summary>
         /// 按钮「反馈态」——显示切换结果（成功=绿 / 失败=红 / 进行中=蓝）。
         ///
         /// color = null 表示退回正常态（按 _normal/_hover/_press 画）。
@@ -211,9 +259,30 @@ namespace V2rayNSwitch
             }
 
             // 文字
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
-                TextFormatFlags.EndEllipsis);
+            if (_sub.Length > 0)
+            {
+                // 两行：主文字在上、副标题（小字）在下
+                if (_subFont == null || _subFont.SizeInPoints != 8f)
+                {
+                    if (_subFont != null) { try { _subFont.Dispose(); } catch { } }
+                    _subFont = new Font(Font.FontFamily, 8f, FontStyle.Regular);
+                }
+                int hH = Height / 2;
+                TextRenderer.DrawText(g, Text, Font,
+                    new Rectangle(0, 4, Width, hH - 2), ForeColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(g, _sub, _subFont,
+                    new Rectangle(2, hH - 1, Width - 4, Height - hH - 4), _subColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.EndEllipsis);
+            }
+            else
+            {
+                TextRenderer.DrawText(g, Text, Font, ClientRectangle, ForeColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.EndEllipsis);
+            }
 
             // 禁用态
             if (!Enabled)

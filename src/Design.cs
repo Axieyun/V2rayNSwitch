@@ -163,7 +163,9 @@ namespace V2rayNSwitch
 
         /// <summary>三个面板的固定高度（日志区吃剩余空间）</summary>
         public const int StatusSectionH = 236;
-        public const int ActionSectionH = 292;
+        // 292 → 322：v1.1.1 多了一行「Codex 环境」（一键设置 / 指南），
+        // 行底 = Padding(14)+6+56+2+22+30+32+32+28+30+30+24 = 306，加下 Padding 14 = 320。
+        public const int ActionSectionH = 322;
         public const int LogSectionMinH = 172;
 
         /// <summary>

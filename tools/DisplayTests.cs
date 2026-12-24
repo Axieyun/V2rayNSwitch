@@ -116,6 +116,8 @@ sealed class DisplayTests : MainForm
 
         await Task.Delay(100);
 
+        try { typeof(MainForm).GetMethod("RefreshCodexLabel", flags).Invoke(this, null); } catch { }
+
         int actual = GetDpiForWindow(Handle);
         Console.WriteLine("OS={0} real DPI={1}  _displayDpi={2}",
             Environment.OSVersion.Version, actual, Field<int>("_displayDpi"));

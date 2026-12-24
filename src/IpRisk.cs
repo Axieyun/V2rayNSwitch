@@ -57,6 +57,20 @@ namespace V2rayNSwitch
             public string CompanyType = "";
             /// <summary>ip.net.coffee 的 trust_score（0..100），-1 = 未知</summary>
             public int TrustScore = -1;
+            /// <summary>
+            /// 人机流量：人类访客占比（0..100，ip.net.coffee 的 /api/ipv2/radar/{asn}，
+            /// 来自 Cloudflare Radar 近 28 天统计，再按本 IP 的风险信号修正），
+            /// -1 = 未知。
+            ///
+            /// 页面上的「人机流量」一行就是这个：≥55 人类偏多 / ≥40 人机混合 / 其余机器偏多。
+            /// </summary>
+            public double HumanRatio = -1;
+            /// <summary>人机流量：机器占比（= 100 - HumanRatio），-1 = 未知</summary>
+            public double BotRatio = -1;
+            /// <summary>人机流量数据的范围说明（"28d"），空 = 没拿到</summary>
+            public string HumanRange = "";
+            /// <summary>人机流量是「真实统计」还是「按网络类型估算」（页面上的 tooltip 也这么写）</summary>
+            public bool HumanEstimated = true;
             public string Isp = "";
             public string Country = "";
             public string CountryCode = "";
@@ -164,6 +178,9 @@ namespace V2rayNSwitch
             public bool IsTor;
             public bool IsMobile;
             public bool IsPrivate;
+            /// <summary>ip.net.coffee 的 is_crawler / is_abuser（人机流量修正用）</summary>
+            public bool IsCrawler;
+            public bool IsAbuser;
 
             /// <summary>哪些判定来自本地规则（不吃 API 脸色）</summary>
             public List<string> LocalEvidence = new List<string>();
@@ -195,6 +212,7 @@ namespace V2rayNSwitch
 
             bool LooksLikeCrawler()
             {
+                if (IsCrawler) return true;
                 if (string.IsNullOrEmpty(Rdns)) return false;
                 var r = Rdns.ToLowerInvariant();
                 return r.Contains("googlebot") || r.Contains("bingbot") ||
@@ -373,6 +391,202 @@ namespace V2rayNSwitch
 
                 return "住宅（证据不足：没有 company_type/asn_kind/rDNS 佐证）";
             }
+
+            // -------------------------------------------------------------
+            // Claude AI 信任评分（Trust Score）
+            // -------------------------------------------------------------
+            //
+            // 来源：ip.net.coffee 的 /claude/ 页面（它自身的 trust_score 字段），
+            // 和我们已取的 /api/ipv2/lookup/ 里的 trust_score 是同一个数
+            // （实测多个 IP 一致：8.8.8.8→63、某个机房段→79、某住宅段→81）。
+            // 分档来自它 claude-page.js 的 scoreLabel()：
+            //   >=95 极度纯净 / >=80 纯净 / >=50 良好 / >=25 中性 / <25 可疑
+            //
+            // 还有一个「受限地区强制 0 分」的规则（claude-page.js 的
+            // CLAUDE_RESTRICTED_CC）：CN/HK/MO/RU/KP/IR/SY/CU/BY/VE
+            // 这些地区 Claude 会严格风控 —— 即使 trust_score 很高也一样。
+
+            /// <summary>Claude 的受限地区（取自 ip.net.coffee/claude/ 页面）</summary>
+            static readonly Dictionary<string, string> ClaudeRestricted =
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    { "CN", "中国大陆" }, { "HK", "香港" }, { "MO", "澳门" },
+                    { "RU", "俄罗斯" }, { "KP", "朝鲜" }, { "IR", "伊朗" },
+                    { "SY", "叙利亚" }, { "CU", "古巴" }, { "BY", "白俄罗斯" },
+                    { "VE", "委内瑞拉" },
+                };
+
+            /// <summary>这个国家是不是 Claude 的「受限地区」（会严格风控）</summary>
+            public string ClaudeRestrictedName()
+            {
+                if (string.IsNullOrEmpty(CountryCode)) return "";
+                string name;
+                if (ClaudeRestricted.TryGetValue(CountryCode, out name)) return name;
+                return "";
+            }
+
+            /// <summary>Trust Score 分档文字（和 ip.net.coffee 的 scoreLabel 一致）</summary>
+            public string TrustLabel()
+            {
+                if (TrustScore < 0) return "";
+                if (TrustScore >= 95) return "极度纯净";
+                if (TrustScore >= 80) return "纯净";
+                if (TrustScore >= 50) return "良好";
+                if (TrustScore >= 25) return "中性";
+                return "可疑";
+            }
+
+            /// <summary>
+            /// Claude AI 信任评分一行（给人看）。
+            /// 例：100/100  极度纯净
+            /// </summary>
+            public string TrustText()
+            {
+                if (TrustScore < 0) return "";
+                return TrustScore + "/100  " + TrustLabel();
+            }
+
+            /// <summary>
+            /// 「Claude 信任分」的完整一句（含受限地区警告）。
+            /// 例：Claude 信任分  100/100  极度纯净
+            ///      ⚠ 位于受限地区「香港」—— Claude 会严格风控（按 0 分算）
+            /// </summary>
+            public string TrustLine()
+            {
+                if (TrustScore < 0) return "";
+                var s = "Claude 信任分  " + TrustText();
+                var r = ClaudeRestrictedName();
+                if (!string.IsNullOrEmpty(r))
+                    s += "   ⚠ 位于受限地区（" + r + "）—— Claude 会严格风控，按 0 分算";
+                return s;
+            }
+
+            // -------------------------------------------------------------
+            // 人机流量（Human / Bot traffic）
+            // -------------------------------------------------------------
+            //
+            // 来源：ip.net.coffee 的 /ip/ 页面上「使用场景 / 类型」卡片里的
+            // 「人机流量」一行。它的数据来自 Cloudflare Radar 的 ASN 级统计
+            // （近 28 天），再用本 IP 的风险信号修正：
+            //     is_tor      → ×0.4
+            //     is_proxy / is_vpn → ×0.6
+            //     is_crawler  → min(h, h*0.3+2)
+            //     is_abuser   → −5
+            //   然后夹到 [1, 99]。
+            //
+            // 分档（页面上的彩色标签）：
+            //   ≥55 人类偏多 / ≥40 人机混合 / 其余 机器偏多
+            //
+            // API：GET https://ip.net.coffee/api/ipv2/radar/{asn}
+            //   → {"asn":7018,"ok":true,"human":84.14,"bot":15.86,"range":"28d",...}
+            //   asn 是数字（不带 AS 前缀）。实测 1.2~1.4 秒。
+            //   拿不到（ok=false / 网络失败）时退回页面那套「按网络类型估算」：
+            //     is_public_service → 2 / is_crawler → 6 / is_mobile → 93
+            //     is_datacenter|hosting|cdn → 18 / business → 65 / 其他 → 88
+            //   再走同样的 humanAdjust。这样没网络也能给出稳定的数。
+
+            /// <summary>给人看的人机流量分档（和页面 pill 一致）</summary>
+            public string HumanLabel()
+            {
+                if (HumanRatio < 0) return "";
+                if (HumanRatio >= 55) return "人类偏多";
+                if (HumanRatio >= 40) return "人机混合";
+                return "机器偏多";
+            }
+
+            /// <summary>
+            /// 人机流量一行（给人看）。
+            /// 例：人类 84.1% / 机器 15.9%   人类偏多（近 28 天 ASN 统计，已按本 IP 修正）
+            /// </summary>
+            public string HumanText()
+            {
+                if (HumanRatio < 0) return "";
+                return "人类 " + HumanRatio.ToString("0.#") + "% / 机器 " + BotRatio.ToString("0.#") + "%  "
+                    + HumanLabel()
+                    + (HumanEstimated
+                        ? "（按网络类型估算）"
+                        : "（近 28 天 ASN 统计，已按本 IP 修正）");
+            }
+
+            /// <summary>完整一行，带「人机流量」前缀</summary>
+            public string HumanLine()
+            {
+                if (HumanRatio < 0) return "";
+                return "人机流量  " + HumanText();
+            }
+
+            /// <summary>
+            /// 按页面 humanEstimate 的规则估算人类占比（拿不到 ASN 统计时的兜底）。
+            /// </summary>
+            double EstimateHumanBase()
+            {
+                if (IsDatacenter || string.Equals(CompanyType, "hosting", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(AsnKind, "hosting", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(AsnKind, "cdn", StringComparison.OrdinalIgnoreCase))
+                    return 18;
+                if (IsMobile) return 93;
+                if (string.Equals(CompanyType, "business", StringComparison.OrdinalIgnoreCase)) return 65;
+                return 88;
+            }
+
+            /// <summary>把页面的 humanAdjust 那一套乘数作用到 h 上</summary>
+            double AdjustHuman(double h)
+            {
+                if (IsTor) h *= 0.4;
+                else if (IsProxy || IsVpn) h *= 0.6;
+                if (LooksLikeCrawler()) h = Math.Min(h, h * 0.3 + 2);
+                if (h < 1) h = 1;
+                if (h > 99) h = 99;
+                return h;
+            }
+
+            /// <summary>
+            /// 填 HumanRatio / BotRatio。asn 数字（不带 AS），0 = 没有 ASN。
+            /// 先试真实的 Radar 统计，失败退回估算。失败不抛异常。
+            /// </summary>
+            public void FillHumanTraffic()
+            {
+                if (HumanRatio >= 0) return;      // 已经算过
+                double h = -1;
+                bool estimated = true;
+                string range = "";
+
+                if (!string.IsNullOrEmpty(Asn) && !IsPrivate)
+                {
+                    var digits = Asn.StartsWith("AS", StringComparison.OrdinalIgnoreCase)
+                        ? Asn.Substring(2) : Asn;
+                    int n;
+                    if (int.TryParse(digits, out n) && n > 0)
+                    {
+                        try
+                        {
+                            var url = "https://ip.net.coffee/api/ipv2/radar/" + n;
+                            var json = Core.HttpGet(url, 6000);
+                            if (!string.IsNullOrEmpty(json) && Util.JsonBool(json, "ok"))
+                            {
+                                var hs = Util.JsonField(json, "human");
+                                double hv;
+                                if (!string.IsNullOrEmpty(hs)
+                                    && double.TryParse(hs, System.Globalization.NumberStyles.Float,
+                                        System.Globalization.CultureInfo.InvariantCulture, out hv))
+                                {
+                                    h = hv;
+                                    estimated = false;
+                                    range = Util.JsonField(json, "range") ?? "";
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                if (h < 0) h = EstimateHumanBase();
+                h = AdjustHuman(h);
+                HumanRatio = Math.Round(h, 1);
+                BotRatio = Math.Round(100 - HumanRatio, 1);
+                HumanEstimated = estimated;
+                HumanRange = range;
+            }
         }
 
         // -----------------------------------------------------------------
@@ -455,7 +669,15 @@ namespace V2rayNSwitch
             }
 
             var result = QueryUncached(ip);
-            if (!string.IsNullOrEmpty(result.Source) && string.IsNullOrEmpty(skip))
+            // 只有「拿到完整画像」才进缓存。
+            //
+            // 原来只要 Source 非空就缓存 —— 但 ip.net.coffee 超时那种半成品
+            // （Source 是 ip-api，而 TrustScore 还是 -1）也会被缓存 10 分钟，
+            // 于是后面 10 分钟里这个 IP 的「信誉」列一直是「—」，
+            // 就算网络已经恢复了也不会重查。
+            // 信任分来自 ip.net.coffee，是这里最有价值的一列；缺了它就别缓存。
+            bool complete = !string.IsNullOrEmpty(result.Source) && result.TrustScore >= 0;
+            if (complete && string.IsNullOrEmpty(skip))
             {
                 lock (_cacheLock)
                 {
@@ -552,6 +774,10 @@ namespace V2rayNSwitch
             // 取**多数派**的国家码/国家。平票时按 provider 顺序（ip-api 优先，它字段最全）。
             var results = new Profile[providers.Count];
             var tasks = new List<System.Threading.Tasks.Task>();
+            int ipNetIdx = -1;
+            if (!skip.Contains("ipnet") && providers.Count > 0
+                && providers[providers.Count - 1] == (Func<string, Profile>)FromIpNetCoffee)
+                ipNetIdx = providers.Count - 1;
             for (int i = 0; i < providers.Count; i++)
             {
                 int idx = i;
@@ -563,6 +789,22 @@ namespace V2rayNSwitch
                 }));
             }
             try { System.Threading.Tasks.Task.WaitAll(tasks.ToArray(), 9000); } catch { }
+
+            // ip.net.coffee 通常是最慢的那个（平时 2~4 秒；并发多时能到 9 秒以上），
+            // 而上面 9000 的外层预算正好和它 curl 的 9 秒超时撞在一起 —— 稍微晚一点
+            // 回来，results 里那格还是 null，trust_score 就丢了，体检报告里「信誉」列
+            // 显示成「—」。它是**唯一**给信任分/机房判定的源，多等一会儿值得。
+            // （实测 2026-12-24：8 路并发下某住宅出口的 trust 掉成 -1，
+            //   单独查是 100。）
+            if (ipNetIdx >= 0 && ipNetIdx < tasks.Count && !tasks[ipNetIdx].IsCompleted)
+            {
+                try
+                {
+                    System.Threading.Tasks.Task.WaitAll(
+                        new System.Threading.Tasks.Task[] { tasks[ipNetIdx] }, 6000);
+                }
+                catch { }
+            }
 
             // 有效源：有国家码或 ASN
             var valid = new List<Profile>();
@@ -653,6 +895,8 @@ namespace V2rayNSwitch
                 if (r.IsProxy) p.IsProxy = true;
                 if (r.IsTor) p.IsTor = true;
                 if (r.IsMobile) p.IsMobile = true;
+                if (r.IsCrawler) p.IsCrawler = true;
+                if (r.IsAbuser) p.IsAbuser = true;
             }
             // asname / asn_kind / company_type / trust_score 也取并集（winner 可能没有这些字段）
             foreach (var r in valid)
@@ -743,6 +987,12 @@ namespace V2rayNSwitch
                     p.LocalEvidence.Add("ASN 名称不像云厂商，推断为住宅/普通线路");
                 }
             }
+
+            // ---- 8. 人机流量（人类/机器占比） ----
+            // 依赖上面的 IsDatacenter/IsMobile/IsTor/... 判定，所以放在最后。
+            // 走 ip.net.coffee 的 Radar 统计（1~1.5 秒）；拿不到就按网络类型估算。
+            // 失败不影响其他地方 —— 内部全是 try/catch。
+            try { p.FillHumanTraffic(); } catch { }
 
             return p;
         }
@@ -871,7 +1121,11 @@ namespace V2rayNSwitch
         static Profile FromIpNetCoffee(string ip)
         {
             var url = "https://ip.net.coffee/api/ipv2/lookup/" + ip;
-            var json = Core.HttpGet(url, 9000);
+            // 9000 → 15000：这是唯一给 trust_score / is_datacenter 的源，
+            // 平时 1.5~3 秒，并发多时实测能到 9 秒以上（2026-12-24：8 路并发
+            // 把某条住宅出口的信任分拖成 -1，单独查是 100）。
+            // 外层查询预算也同步放宽（见 WaitAll 后面的补等 6 秒）。
+            var json = Core.HttpGet(url, 15000);
             if (string.IsNullOrEmpty(json)) return null;
             if (json.Contains("\"error\"")) return null;
 
@@ -901,6 +1155,8 @@ namespace V2rayNSwitch
             p.IsVpn = Util.JsonBool(json, "is_vpn");
             p.IsTor = Util.JsonBool(json, "is_tor");
             p.IsMobile = Util.JsonBool(json, "is_mobile");
+            p.IsCrawler = Util.JsonBool(json, "is_crawler");
+            p.IsAbuser = Util.JsonBool(json, "is_abuser");
             p.IsResidential = !p.IsDatacenter && !p.IsProxy && !p.IsVpn && !p.IsTor;
 
             var rdns = Util.JsonField(json, "rdns");
@@ -1042,6 +1298,12 @@ namespace V2rayNSwitch
             var verdict = p.ResidentialVerdict();
             if (!string.IsNullOrEmpty(verdict))
                 sb.AppendLine("  家宽判定  " + verdict);
+            var trust = p.TrustLine();
+            if (!string.IsNullOrEmpty(trust))
+                sb.AppendLine("  " + trust);
+            var human = p.HumanLine();
+            if (!string.IsNullOrEmpty(human))
+                sb.AppendLine("  " + human);
             if (!string.IsNullOrEmpty(p.Isp) && p.Isp != p.AsOrg)
                 sb.AppendLine("  ISP       " + p.Isp);
             if (!string.IsNullOrEmpty(p.Rdns))

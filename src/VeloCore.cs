@@ -35,12 +35,11 @@ namespace V2rayNSwitch
     ///   → InvokePattern.Invoke()。
     /// 这一步在本机实测**不会弹 UAC**（runas 直接以高完整性启动，~1.9 秒）。
     ///
-    /// **兜底：直接拉起 velocore.exe**（`-c config.json --ctl 管道名`）。
-    /// 只在 UIA 点击失败时用 —— 这条路的问题是：v2rayN 的 GUI 不认这个内核
-    /// （ctl 管道名虽然能猜到 `v2rayn-velo-*`，但 v2rayN 那边不会重连），
-    /// 而且如果端口不对还会把 v2rayN 的 LocalPort 顶到下一个空闲端口
-    /// （实测把 30808 顶成 30818，就是因为当时有个孤儿内核占着 30808）。
-    /// 所以兜底只在真的没办法时走。
+    /// **兜底「直接拉起 velocore.exe」已经删除**（2026-12-23 事故后）：
+    /// 那会抢走 v2rayN 的端口 —— v2rayN 自己的内核起不来（`port already in use`），
+    /// 换到 30818/30823 另起一个 → 两个内核 + 两块 TUN 网卡，
+    /// 流量走孤儿那个（旧节点）→ **在 v2rayN 里切节点完全没效果，出口 IP 永远不变**。
+    /// 现在只剩「UIA 点 v2rayN 的『重启服务』」；同时有多个内核时先清孤儿。
     /// </summary>
     internal static class VeloCore
     {
@@ -50,7 +49,6 @@ namespace V2rayNSwitch
         const int PipeReuseTimeoutMs = 15000;   // 等新内核起来的轮询上限
         static readonly object _lock = new object();
         static DateTime _lastAttempt = DateTime.MinValue;
-        static int _failCount;
 
         /// <summary>内核进程在不在（按进程名找）</summary>
         public static bool IsRunning()
@@ -63,6 +61,21 @@ namespace V2rayNSwitch
                 return any;
             }
             catch { return false; }
+        }
+
+        /// <summary>
+        /// 内核进程的个数（v2rayN 应当只有一个；≥2 说明有孤儿内核在抢 TUN / 端口）。
+        /// </summary>
+        public static int Count()
+        {
+            try
+            {
+                var ps = Process.GetProcessesByName("velocore");
+                int n = ps.Length;
+                foreach (var p in ps) { try { p.Dispose(); } catch { } }
+                return n;
+            }
+            catch { return 0; }
         }
 
         /// <summary>v2rayN 主程序在不在（它不在就别瞎拉内核 —— 拉起来也没人管）</summary>
@@ -117,13 +130,94 @@ namespace V2rayNSwitch
         }
 
         /// <summary>
+        /// 杀掉孤儿内核：保留 v2rayN 自己的那个（父进程是 v2rayN.exe），
+        /// 杀多余的。**杀之前必须确认认得出哪一个该留**，认不出就一个都不杀
+        /// （宁可不修，也不能把唯一的内核干掉 —— 那会让机器直接断网）。
+        /// 返回杀掉的个数。
+        /// </summary>
+        public static int KillOrphans(Action<string> log)
+        {
+            int killed = 0;
+            try
+            {
+                var all = Process.GetProcessesByName("velocore");
+                if (all.Length <= 1)
+                {
+                    foreach (var p0 in all) { try { p0.Dispose(); } catch { } }
+                    return 0;
+                }
+
+                // 用父进程判据（只在真要杀孤儿时才付这个代价）
+                int keepPid = FindV2rayNCorePid(all);
+                if (keepPid > 0)
+                {
+                    foreach (var p in all)
+                    {
+                        if (p.Id == keepPid) continue;
+                        try { p.Kill(); killed++; } catch { }
+                    }
+                }
+                else
+                {
+                    if (log != null) log("认不出哪个内核是 v2rayN 的，跳过清理");
+                }
+
+                foreach (var p in all) { try { p.Dispose(); } catch { } }
+            }
+            catch { }
+            return killed;
+        }
+
+        /// <summary>
+        /// 找 v2rayN 自己启动的那个 velocore 的 pid（父进程 == v2rayN.exe 的那个）。
+        /// 找不到返回 0。
+        /// </summary>
+        static int FindV2rayNCorePid(Process[] cores)
+        {
+            if (cores == null || cores.Length == 0) return 0;
+            try
+            {
+                var wanted = new HashSet<int>();
+                foreach (var vp in Process.GetProcessesByName("v2rayN"))
+                {
+                    wanted.Add(vp.Id);
+                    try { vp.Dispose(); } catch { }
+                }
+                if (wanted.Count == 0) return 0;
+
+                // 查每个 core 的父 pid
+                var wmi = new System.Management.ManagementClass("Win32_Process");
+                var se = new System.Management.ManagementObjectSearcher(
+                    "SELECT ProcessId, ParentProcessId FROM Win32_Process WHERE Name = 'velocore.exe'");
+                foreach (var mo in se.Get())
+                {
+                    int pid = Convert.ToInt32(mo["ProcessId"]);
+                    int ppid = Convert.ToInt32(mo["ParentProcessId"]);
+                    if (wanted.Contains(ppid)) return pid;
+                }
+                se.Dispose();
+                wmi.Dispose();
+            }
+            catch { }
+            return 0;
+        }
+
+        /// <summary>
         /// 尽力重启内核。
         ///
-        /// 顺序：
-        ///   1. 先用 UIA 点 v2rayN 自己的「重启服务」（最优 —— v2rayN GUI 会重新接上，
-        ///      端口按 guiNConfig 的 LocalPort 走，节点/模式用 state.json）
-        ///   2. 失败再直接拉起 velocore.exe（兜底 —— 内核能起来、TUN 也通，
-        ///      但 v2rayN GUI 不认它，端口也可能错位）
+        /// ## 只走 v2rayN 自己的「重启服务」（2026-12-23 事故后改的）
+        ///
+        /// 原来 UIA 点失败会兜底「直接拉起 velocore.exe」。这条路出了事故：
+        /// v2rayN 刚启动、它的内核还没起来（或端口被冲掉）时，本程序抢先拉了一个
+        /// 内核占住 30808 —— v2rayN 自己的内核起不来（日志 `port ... already in use`），
+        /// 被逼换到 30818/30823 另起一个。于是**两个内核 + 两块 TUN 网卡**，
+        /// 网络流量走了孤儿那个（旧节点），用户在 v2rayN 里切节点完全没效果 ——
+        /// 出口 IP 永远不变。
+        ///
+        /// 所以现在**不再自己起内核**：
+        ///   · 有多个内核 → 先清掉孤儿（只留 v2rayN 那个）
+        ///   · 内核不在 → 只走 UIA 点 v2rayN 的「重启服务」（它会自己带好端口和 ctl 管道）
+        ///   · UIA 失败 → 返回 false，让用户去 v2rayN 里点（不再抢端口）
         ///
         /// 返回 true 表示内核已经重新跑起来（HTTP 控制接口通了）。
         /// 不会抛异常 —— 失败只记日志、返回 false。
@@ -137,6 +231,14 @@ namespace V2rayNSwitch
 
                 if (IsRunning())
                 {
+                    // 有核但可能有孤儿（≥2 个）—— 清掉多余的，避免双 TUN 抢流量
+                    int n = Count();
+                    if (n > 1)
+                    {
+                        int killed = KillOrphans(log);
+                        if (killed > 0 && log != null)
+                            log("发现 " + n + " 个内核（有孤儿占着 TUN）—— 已清掉 " + killed + " 个");
+                    }
                     if (log != null) log("内核进程还在，不需要重启");
                     return false;
                 }
@@ -148,21 +250,20 @@ namespace V2rayNSwitch
 
                 _lastAttempt = DateTime.Now;
 
-                // ---- 1. 首选：UIA 点 v2rayN 的「重启服务」----
+                // 只走 UIA 点 v2rayN 自己的「重启服务」—— 它会带对端口和 ctl 管道
                 bool uiaOk;
                 string uiaErr;
                 if (TryUiaRestartService(log, out uiaOk, out uiaErr) && uiaOk)
                 {
                     if (WaitCoreBack(log, "重启服务", 25000)) return true;
-                    if (log != null) log("点了「重启服务」但内核 25 秒内没回来，改直接拉起内核…");
+                    if (log != null) log("点了「重启服务」但内核 25 秒内没回来 —— 去 v2rayN 里手动点一次");
+                    return false;
                 }
-                else if (log != null && !string.IsNullOrEmpty(uiaErr))
+                else if (log != null)
                 {
-                    log("UIA「重启服务」没成功（" + uiaErr + "）—— 改直接拉起内核…");
+                    log("UIA「重启服务」没成功（" + (string.IsNullOrEmpty(uiaErr) ? "未知原因" : uiaErr) + "）—— 到 v2rayN 托盘菜单里点「重启服务」");
                 }
-
-                // ---- 2. 兜底：直接拉起 velocore.exe ----
-                return DirectStart(log);
+                return false;
             }
         }
 
@@ -175,7 +276,6 @@ namespace V2rayNSwitch
                 Thread.Sleep(500);
                 if (VeloApi.Alive())
                 {
-                    _failCount = 0;
                     if (log != null) log("内核已重启（" + how + "）");
                     return true;
                 }
@@ -280,134 +380,10 @@ namespace V2rayNSwitch
             }
         }
 
-        /// <summary>
-        /// 兜底：直接拉起 velocore.exe（`-c config.json --ctl 管道名`）。
-        /// 注意 —— 这条路拉起来的内核 v2rayN GUI 不认，只在 UIA 失败时用。
-        /// </summary>
-        static bool DirectStart(Action<string> log)
-        {
-            {
-                if (!V2rayNRunning())
-                {
-                    if (log != null) log("v2rayN 没在运行，不重启内核（拉起来也没人接管道）");
-                    return false;
-                }
-
-                _lastAttempt = DateTime.Now;
-
-                var appDir = V2Config.AppDir;
-                if (string.IsNullOrEmpty(appDir))
-                {
-                    if (log != null) log("找不到 v2rayN 目录，没法重启内核");
-                    return false;
-                }
-
-                var exe = Path.Combine(appDir, @"bin\velocore\velocore.exe");
-                var cfg = Path.Combine(appDir, @"binConfigs\config.json");
-                if (!File.Exists(exe))
-                {
-                    if (log != null) log("找不到内核 " + exe);
-                    return false;
-                }
-                if (!File.Exists(cfg))
-                {
-                    if (log != null) log("找不到内核配置 " + cfg);
-                    return false;
-                }
-
-                // ctl 管道：先枚举，找不到就用上次记住的
-                var pipe = FindCtlPipe();
-                if (string.IsNullOrEmpty(pipe)) pipe = Core.VeloCtlPipe;
-
-                var args = "-c " + Util.QuoteArgument(cfg);
-                if (!string.IsNullOrEmpty(pipe))
-                {
-                    args += " --ctl " + Util.QuoteArgument(pipe);
-                    RememberPipe(pipe);
-                }
-                else if (log != null)
-                {
-                    log("没找到 v2rayN 的 ctl 管道（v2rayn-velo-*）—— 内核会起来，但 v2rayN 界面可能连不上");
-                }
-
-                try
-                {
-                    if (log != null)
-                        log("正在重启内核: " + Path.GetFileName(exe) + " " + args);
-
-                    // ⚠ 内核需要管理员权限（wintun 建 TUN 网卡要 admin）。
-                    //  实测（2026-12-23）：普通权限直接 Process.Start(velocore.exe) 会立刻退出：
-                    //    E wintun: failed to create adapter err=5 (admin required ...)
-                    //    E TUN device open failed (root/admin required)
-                    //  所以先看自己是不是管理员：
-                    //    · 是 → 直接起进程
-                    //    · 否 → 走 ShellExecute + runas（会弹 UAC；本机实测 1.9s 自动通过）
-                    bool elevated = Core.IsElevated();
-                    ProcessStartInfo psi;
-                    if (elevated)
-                    {
-                        psi = new ProcessStartInfo
-                        {
-                            FileName = exe,
-                            Arguments = args,
-                            WorkingDirectory = Path.GetDirectoryName(exe),
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                        };
-                    }
-                    else
-                    {
-                        // 非管理员：ShellExecute + runas（会弹 UAC；本机实测 1.9 秒自动通过）。
-                        // 直接用 exe + runas —— 走 cmd 的话 cmd 会一直挂着等子进程。
-                        psi = new ProcessStartInfo
-                        {
-                            FileName = exe,
-                            Arguments = args,
-                            WorkingDirectory = Path.GetDirectoryName(exe),
-                            UseShellExecute = true,
-                            Verb = "runas",
-                            WindowStyle = ProcessWindowStyle.Hidden,
-                        };
-                    }
-
-                    var p = Process.Start(psi);
-                    if (p == null)
-                    {
-                        _failCount++;
-                        if (log != null) log("内核没能启动（Process.Start 返回 null）");
-                        return false;
-                    }
-                    try { p.Dispose(); } catch { }
-
-                    // 等 HTTP 控制接口回来（最多 20 秒）
-                    for (int i = 0; i < 40; i++)
-                    {
-                        Thread.Sleep(500);
-                        if (VeloApi.Alive())
-                        {
-                            _failCount = 0;
-                            if (log != null) log("内核已重启（HTTP 控制接口已恢复）"
-                                + (elevated ? "" : " —— 用了管理员权限（UAC）"));
-                            return true;
-                        }
-                    }
-                    _failCount++;
-                    if (log != null) log("内核进程已拉起，但 20 秒内控制接口没恢复");
-                    return false;
-                }
-                catch (Exception ex)
-                {
-                    _failCount++;
-                    if (log != null) log("重启内核失败: " + ex.Message);
-                    return false;
-                }
-            }
-        }
-
         /// <summary>重置冷却（用户手动触发 / 设置变化时）</summary>
         public static void Reset()
         {
-            lock (_lock) { _lastAttempt = DateTime.MinValue; _failCount = 0; }
+            lock (_lock) { _lastAttempt = DateTime.MinValue; }
         }
     }
 }

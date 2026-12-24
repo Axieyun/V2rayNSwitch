@@ -3,7 +3,7 @@
 从 [clash-switch](https://github.com/Axieyun/clash-switch) 移植，适配 **v2rayN + velocore**。
 原项目（Clash Plus / mihomo）**完全没动**，这是独立的新目录。
 
-**当前版本：v1.1.0** · 单个 exe（~390 KB，.NET Framework 4.x，无任何第三方依赖）
+**当前版本：v1.1.0** · 单个 exe（~417 KB，.NET Framework 4.x，无任何第三方依赖）
 
 ---
 
@@ -18,6 +18,9 @@
 - WebRTC 防泄漏（检测并给出结论）
 - 出口 IP / 风险画像 / **节点体检**（逐条实测所有节点，给出该用哪条）
 - **ASN 归属 / 真家宽 vs 伪家宽判定**
+- **Claude AI 信任评分（Trust Score）+ 受限地区警告**
+- **人机流量**（人类/机器访客占比，来自 ip.net.coffee 的 Cloudflare Radar 统计）
+- **一键设置 Codex 使用环境**（TLS 指纹 chrome / 拦 QUIC / OpenAI 分流 / 分路 DNS / 禁 IPv6）
 - 网段热度趋势（ip.net.coffee，看这个 /24 最近多热）
 - 节点体检报告保存 + 过期提醒（不用每次重跑）
 
@@ -64,6 +67,8 @@ V2rayNSwitch.exe --node-scan        节点体检：逐条实测，给出该用�
 V2rayNSwitch.exe --node-scan-last   看上次体检报告（不用重跑）
 V2rayNSwitch.exe --node-test        节点体检（旧名 / 同上）
 V2rayNSwitch.exe --claude-exit      探测 Claude 实际出口（含 IPv6）
+V2rayNSwitch.exe --codex-status     看 Codex 环境（TLS指纹/拦QUIC/OpenAI分流/分路DNS/禁IPv6）
+V2rayNSwitch.exe --codex-setup      一键设置 Codex 使用环境（会重启 v2rayN）
 
 V2rayNSwitch.exe --dns-leak         检测 DNS 泄露
 V2rayNSwitch.exe --webrtc-test      检测 WebRTC 泄漏
@@ -98,6 +103,77 @@ RFC 5737 / RFC 3849 文档保留段原样保留。想留完整 IP 就加 `--no-m
 - 每条节点：`ClaudeExit.ProbeTrace` 一次 `cdn-cgi/trace` 同时拿出口 IP 和 Cloudflare loc
 - 结果自动存到 `%LOCALAPPDATA%\V2rayNSwitch\node-scan-latest.json / .txt`；**超过 3 天**会警告；
   取消/失败的那轮**不会覆盖**上次的好结果
+
+---
+
+## Claude 信任评分（Trust Score）
+
+`--ip-risk` 与 GUI 的 IP 画像多一行（家宽判定下面）：
+
+```
+Claude 信任分  100/100  极度纯净
+```
+
+- 来源：ip.net.coffee 的 `/claude/` 页面（同一 `trust_score` 字段，和我们已取的
+  `/api/ipv2/lookup/` 的值一致 —— 实测多个 IP 数值相同）
+- 分档对齐它的 `scoreLabel()`：≥95 极度纯净 / ≥80 纯净 / ≥50 良好 / ≥25 中性 / <25 可疑
+- **受限地区**（CN / HK / MO / RU / KP / IR / SY / CU / BY / VE）会追加警告
+  「⚠ 位于受限地区（香港）—— Claude 会严格风控，按 0 分算」
+- 节点体检报告新增「信誉」列（同样带 ⚠ 标记），存盘 JSON 增加 `"trust"` 字段
+
+---
+
+## 人机流量（Human / Bot traffic）
+
+`--ip-risk` 与 GUI 的 IP 画像多一行（信任分下面）：
+
+```
+人机流量  人类 84.1% / 机器 15.9%  人类偏多（近 28 天 ASN 统计，已按本 IP 修正）
+```
+
+- 来源：ip.net.coffee 的 `/ip/` 页面「使用场景 / 类型」卡片里的「人机流量」一行。
+  它的数来自 Cloudflare Radar 的 **ASN 级**近 28 天统计
+  （`GET https://ip.net.coffee/api/ipv2/radar/{asn}`，asn 是数字、不带 `AS`），
+  再用本 IP 的风险信号修正（Tor ×0.4 / 代理·VPN ×0.6 / 爬虫 `min(h, h*0.3+2)` /
+  滥用 −5，最后夹在 1~99）
+- 分档对齐它的 pill：**≥55 人类偏多 / ≥40 人机混合 / 其余 机器偏多**
+- 拿不到 Radar 统计（网络失败 / ASN 缺失）时退回页面那套「按网络类型估算」
+  （移动 93 / 商业 65 / 机房·hosting·CDN 18 / 爬虫 6），行尾标「按网络类型估算」
+- 节点体检报告新增「人机」列（人类占比，整数百分比），存盘 JSON 增加 `"human"` 字段
+
+---
+
+## 一键设置 Codex 使用环境
+
+依据 [ip.net.coffee/gpt/codex.html](https://ip.net.coffee/gpt/codex.html)
+《Codex 稳定使用指南：11 项关键配置》+ [规则大全](https://ip.net.coffee/gpt/site.html)。
+
+GUI 里「Codex 环境」按钮（和「全局 TUN 模式」「本地直连模式」并排在第 3 个），
+状态显示在按钮下面的小字（已配好 / 部分已配 / 未配置）；
+「工具」行里的 **Codex 指南（11 项）** 是全文入口。
+命令行：`--codex-status`（只读）/ `--codex-setup`（写入 + 重启 v2rayN + 校验）。
+
+**能自动化的 5 项**：
+
+| 指南项 | 写进哪里 | 落到 config.json 的效果 |
+|---|---|---|
+| 3. 强制 TCP、远离 UDP | `CoreBasicItem.VeloBlockQuic = on` | `block-quic = on` |
+| 4. TLS 指纹像浏览器 | `CoreBasicItem.DefFingerprint = chrome` | `velo-nodes.conf` 每条节点 `fingerprint="chrome"` |
+| 5. DNS 走代理（DoH） | `VeloDNSItem.SplitDnsEnabled = true` | `[DNS Server] foreign … via=proxy` + `[DNS Rule] FINAL,foreign` |
+| 6. 禁用 IPv6 | `TunModeItem.EnableIPv6Address = false` + `ClashUIItem.EnableIPv6 = false`；管理员时关物理网卡绑定 | `[Tun] ipv6 = block` |
+| 7/8. OpenAI 单独分流、优先级最高 | `CoreBasicItem.VeloRoutingRules` 最前面插 21 条 `DOMAIN-SUFFIX/ DOMAIN` 规则（对齐 v2fly geosite:openai） | `[Rule]` 前 21 条就是 OpenAI 域名 |
+
+**必须完整重启 v2rayN**（实测结论）：改完 `guiNConfig.json` 后点 v2rayN 的「重启服务」
+只重启内核、**不重新生成 config.json**（所以改的字段不生效）。
+`--codex-setup` 会：停 v2rayN（非管理员用 `runas taskkill`）→ 写 guiNConfig →
+起 v2rayN → 等内核 → 校验 config.json 每项 → 管理员时关物理网卡 IPv6。
+
+**踩过的坑（写进注释了）**：把 `VeloDNSItem.Servers` 直接改成 DoH 的 URL →
+v2rayN 根本起不来内核。只开 `SplitDnsEnabled` 即可（它会自动生成 via=proxy 的
+`[DNS Server] foreign`）。
+
+**改不了的 3 项**（工具只提示）：出口要住宅/ISP IP、单 IP 并发 ≤ 5、路径要短。
+指南全文内置在程序里（`CodexDoc.cs`，点「Codex 指南（11 项）」弹出）。
 
 ---
 

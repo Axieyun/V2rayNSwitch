@@ -3582,6 +3582,48 @@ namespace V2rayNSwitch
                     Environment.ExitCode = 1;
                     return;
                 }
+
+                // ---- Codex 使用环境（ip.net.coffee/gpt/codex.html 的 11 项里能自动化的）----
+                //
+                //   --codex-status  只读：看当前 guiNConfig 是不是已经配好
+                //   --codex-setup   写入 + 重启 v2rayN + 校验 config.json
+                //
+                // 覆盖：TLS 指纹 chrome / 拦 QUIC / OpenAI 分流（21 条域名）/
+                //       分路 DNS（foreign via=proxy）/ 禁 IPv6（TUN 侧 + 管理员时物理网卡）
+                if (a == "--codex-status" || a == "--codex-setup")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+
+                    if (a == "--codex-status")
+                    {
+                        var cs = CodexEnv.Inspect();
+                        Console.WriteLine();
+                        Console.WriteLine("  Codex 环境（读 guiNConfig.json）");
+                        Console.WriteLine("  " + cs.Summary());
+                        Console.WriteLine();
+                        Console.WriteLine("  说明：这一行只看 guiNConfig。要确认 v2rayN 真把配置");
+                        Console.WriteLine("        落进 binConfigs\\config.json，跑一次 --codex-setup。");
+                        Console.WriteLine();
+                        Console.WriteLine("  " + (cs.AllOk ? "已经是 Codex 环境" : "还没配全 —— 跑 --codex-setup"));
+                        Console.WriteLine();
+                        Environment.ExitCode = cs.AllOk ? 0 : 2;
+                        return;
+                    }
+
+                    // --codex-setup：写配置 + 重启 v2rayN
+                    if (!Core.IsElevated())
+                    {
+                        Console.WriteLine();
+                        Console.WriteLine("  [!] 当前不是管理员 —— v2rayN 是管理员进程，");
+                        Console.WriteLine("      停它需要 UAC（运行时可能弹窗）。");
+                        Console.WriteLine();
+                    }
+                    bool ok = CodexEnv.Apply(delegate(string m) { Console.WriteLine("  " + m); });
+                    Environment.ExitCode = ok ? 0 : 1;
+                    return;
+                }
+
                 if (a == "--claude-exit")
                 {
                     TryAttachConsole();
@@ -4076,6 +4118,8 @@ namespace V2rayNSwitch
                     Console.WriteLine("  V2rayNSwitch.exe --lang-status  查看浏览器语言当前是什么");
                     Console.WriteLine("  V2rayNSwitch.exe --lang-restore 浏览器语言恢复「跟随系统」（会先关浏览器）");
                     Console.WriteLine("  V2rayNSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-status 看 Codex 环境（TLS指纹/拦QUIC/OpenAI分流/分路DNS/禁IPv6）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-setup  一键设置 Codex 使用环境（会重启 v2rayN）");
                     Console.WriteLine("  V2rayNSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
                     Console.WriteLine("  V2rayNSwitch.exe --settings     查看设置文件内容与 schema 版本");
