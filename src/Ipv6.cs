@@ -98,6 +98,19 @@ namespace V2rayNSwitch
             catch { }
 
             // 每个网卡的绑定状态
+            s.Adapters = GetAdapters();
+
+            // 公网 IPv6（能出网才算）
+            s.PublicV6 = QueryPublicV6();
+            s.V6Reachable = !string.IsNullOrEmpty(s.PublicV6);
+
+            return s;
+        }
+
+        /// <summary>只读本地网卡和 IPv6 绑定状态（不发网络请求，避免关 IPv6 时白等 18 秒超时）</summary>
+        static List<AdapterState> GetAdapters()
+        {
+            var list = new List<AdapterState>();
             try
             {
                 var bindings = ReadBindings();
@@ -108,7 +121,7 @@ namespace V2rayNSwitch
                     var st = new AdapterState
                     {
                         Name = ni.Name,
-                        IsTunLike = IsTunLike(ni),
+                        IsTunLike = Core.IsTunLike(ni),
                         BindingEnabled = bindings.ContainsKey(ni.Name) ? bindings[ni.Name] : true,
                     };
 
@@ -124,16 +137,11 @@ namespace V2rayNSwitch
                     }
                     catch { }
 
-                    s.Adapters.Add(st);
+                    list.Add(st);
                 }
             }
             catch { }
-
-            // 公网 IPv6（能出网才算）
-            s.PublicV6 = QueryPublicV6();
-            s.V6Reachable = !string.IsNullOrEmpty(s.PublicV6);
-
-            return s;
+            return list;
         }
 
         /// <summary>读所有网卡的 ms_tcpip6 绑定状态（走 netsh，不需要管理员）</summary>
@@ -189,17 +197,6 @@ namespace V2rayNSwitch
             return "";
         }
 
-        static bool IsTunLike(NetworkInterface ni)
-        {
-            if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
-            var n = ni.Name ?? "";
-            return n.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("TUN", StringComparison.OrdinalIgnoreCase) >= 0
-                || n.IndexOf("wintun", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
         // -----------------------------------------------------------------
         // 操作
         // -----------------------------------------------------------------
@@ -218,11 +215,13 @@ namespace V2rayNSwitch
             try
             {
                 var bindings = ReadBindings();
+                // 绑定查询失败时不要臆造全 true，避免回滚时误把原本关闭的 IPv6 打开
+                if (bindings.Count == 0) return result;
                 foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || IsTunLike(ni)) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || Core.IsTunLike(ni)) continue;
                     bool enabled;
-                    result[ni.Name] = bindings.TryGetValue(ni.Name, out enabled) ? enabled : true;
+                    if (bindings.TryGetValue(ni.Name, out enabled)) result[ni.Name] = enabled;
                 }
             }
             catch { }
@@ -277,7 +276,7 @@ namespace V2rayNSwitch
                 return results;
             }
 
-            var targets = Get().Adapters
+            var targets = GetAdapters()
                 .Where(a => a.BindingEnabled)
                 .Where(a => scope == Scope.AllAdapters || !a.IsTunLike)
                 .ToList();
@@ -330,7 +329,7 @@ namespace V2rayNSwitch
                 return results;
             }
 
-            var targets = Get().Adapters
+            var targets = GetAdapters()
                 .Where(a => !a.BindingEnabled)
                 .Where(a => scope == Scope.AllAdapters || !a.IsTunLike)
                 .ToList();

@@ -104,17 +104,6 @@ namespace V2rayNSwitch
     {
         public static string ClashExe;
         public static string ConfigDir;
-        public static string SppPath;
-        public static string ProfileDir;
-
-        // 复用同一个 Serializer 实例。原来 3 处各 new 一个，
-        // MaxJsonLength 都要设一遍，改的时候容易漏。
-        static readonly JavaScriptSerializer JsonSer =
-            new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-
-        public static readonly string[] DnsEncrypted = { "tls://1.1.1.1", "tls://8.8.8.8", "tls://1.0.0.1", "tls://8.8.4.4" };
-        public static readonly string[] DnsDomestic = { "223.5.5.5", "119.29.29.29" };
-        public static readonly string[] DnsBootstrap = { "223.5.5.5", "119.29.29.29" };
 
         // ---------------- 时区映射（170 条） ----------------
         // 初始化：探测路径
@@ -157,151 +146,6 @@ namespace V2rayNSwitch
             }
         }
 
-        // 找 Clash 客户端 exe。
-        //
-        // 原来写成三层嵌套（进程 -> 路径 -> 注册表），每层各套一个 try，
-        // 嵌套 10 层。改成「先收集候选，再线性探测」，每层只有一个守卫。
-        public static string FindClashExe()
-        {
-            return FromProcess() ?? FromKnownPaths() ?? FromRegistry();
-        }
-
-        static string FromProcess()
-        {
-            var names = new[] { "v2rayN", "velocore" };
-            foreach (var name in names)
-            {
-                foreach (var p in SafeProcs(name))
-                {
-                    try
-                    {
-                        var path = p.MainModule.FileName;
-                        if (File.Exists(path)) return path;
-                    }
-                    catch { }
-                    finally { p.Dispose(); }
-                }
-            }
-            return null;
-        }
-
-        static System.Diagnostics.Process[] SafeProcs(string name)
-        {
-            try { return System.Diagnostics.Process.GetProcessesByName(name); }
-            catch { return new System.Diagnostics.Process[0]; }
-        }
-
-        static string FromKnownPaths()
-        {
-            var pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            var pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-
-            var candidates = new[]
-            {
-                @"D:\Clash\Clash Plus\MyClash.exe",
-                Path.Combine(local, @"Programs\clash-verge\Clash Verge.exe"),
-                Path.Combine(pf, @"Clash Verge\Clash Verge.exe"),
-                Path.Combine(pf86, @"Clash Verge\Clash Verge.exe"),
-                Path.Combine(pf, @"Clash for Windows\Clash for Windows.exe"),
-                Path.Combine(local, @"Programs\mihomo-party\Mihomo Party.exe"),
-            };
-
-            foreach (var c in candidates)
-                if (File.Exists(c)) return c;
-            return null;
-        }
-
-        static string FromRegistry()
-        {
-            var subs = new[]
-            {
-                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            };
-
-            foreach (var root in new[] { Registry.LocalMachine, Registry.CurrentUser })
-            {
-                foreach (var sub in subs)
-                {
-                    var hit = ScanUninstall(root, sub);
-                    if (hit != null) return hit;
-                }
-            }
-            return null;
-        }
-
-        static string ScanUninstall(RegistryKey root, string sub)
-        {
-            RegistryKey key = null;
-            try { key = root.OpenSubKey(sub); }
-            catch { return null; }
-            if (key == null) return null;
-
-            try
-            {
-                foreach (var name in key.GetSubKeyNames())
-                {
-                    var hit = CheckApp(root, sub + "\\" + name);
-                    if (hit != null) return hit;
-                }
-            }
-            catch { }
-            finally { key.Close(); }
-
-            return null;
-        }
-
-        static string CheckApp(RegistryKey root, string path)
-        {
-            RegistryKey app = null;
-            try { app = root.OpenSubKey(path); }
-            catch { return null; }
-            if (app == null) return null;
-
-            try
-            {
-                var display = app.GetValue("DisplayName") as string;
-                if (display == null) return null;
-                if (!Regex.IsMatch(display, "Clash|Mihomo", RegexOptions.IgnoreCase)) return null;
-
-                foreach (var field in new[] { "DisplayIcon", "InstallLocation" })
-                {
-                    var v = app.GetValue(field) as string;
-                    if (string.IsNullOrEmpty(v)) continue;
-
-                    var m = Regex.Match(v, "^\"?([^\",]+\\.exe)");
-                    if (!m.Success) continue;
-
-                    var exe = m.Groups[1].Value.Trim('"');
-                    if (File.Exists(exe)) return exe;
-                }
-            }
-            catch { }
-            finally { app.Close(); }
-
-            return null;
-        }
-
-        public static string FindConfigDir()
-        {
-            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-            var candidates = new[]
-            {
-                Path.Combine(appData, "Clash Plus", "Clash Plus"),
-                Path.Combine(appData, "clash-verge"),
-                Path.Combine(appData, "io.github.clash-verge-rev.clash-verge-rev"),
-                Path.Combine(appData, "mihomo-party"),
-                Path.Combine(appData, "Clash for Windows"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "clash"),
-            };
-            foreach (var c in candidates)
-            {
-                if (Directory.Exists(c)) return c;
-            }
-            return null;
-        }
-
         public static bool IsElevated()
         {
             try
@@ -327,13 +171,6 @@ namespace V2rayNSwitch
         public static bool StartupCheck = true;
         public static int WatchIntervalIndex = 1;   // 0=30秒 1=1分钟 2=5分钟 3=15分钟
         public static string ThemeName = "dark";
-
-        /// <summary>
-        /// v2rayN 的 ctl 命名管道名（v2rayn-velo-&lt;hash&gt;）—— 内核崩了重启时
-        /// 要原样带回去（v2rayN 的 GUI 靠这个管道跟内核说话）。
-        /// 记住一次，下次 v2rayN 重启管道通常还是同一个。
-        /// </summary>
-        public static string VeloCtlPipe = "";
 
         /// <summary>
         /// 内核崩了自动拉回来（默认开）。
@@ -559,8 +396,6 @@ namespace V2rayNSwitch
                     }
                     else if (k == "skip_restart")
                         SkipRestart = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
-                    else if (k == "velo_ctl_pipe")
-                        VeloCtlPipe = v;
                     else if (k == "auto_restart_core")
                         AutoRestartCore = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "auto_fallback_node")
@@ -590,7 +425,6 @@ namespace V2rayNSwitch
                 sb.AppendLine("watch_interval=" + WatchIntervalIndex);
                 sb.AppendLine("theme=" + ThemeName);
                 sb.AppendLine("skip_restart=" + (SkipRestart ? "1" : "0"));
-                sb.AppendLine("velo_ctl_pipe=" + VeloCtlPipe);
                 sb.AppendLine("auto_restart_core=" + (AutoRestartCore ? "1" : "0"));
                 sb.AppendLine("auto_fallback_node=" + (AutoFallbackNode ? "1" : "0"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
@@ -908,7 +742,7 @@ namespace V2rayNSwitch
                     var msg = ex.Message;
                     if (msg.Contains("429")) errs.Add(src.Name + ": 429 限流");
                     else if (msg.Contains("403")) errs.Add(src.Name + ": 403 拒绝");
-                    else errs.Add(src.Name + ": " + Truncate(msg, 30));
+                    else errs.Add(src.Name + ": " + Util.Truncate(msg, 30));
                 }
             })).ToArray();
 
@@ -988,16 +822,6 @@ namespace V2rayNSwitch
             if (addr.IsIPv6LinkLocal || addr.IsIPv6Multicast) return false;
             if (IpRisk.IsPrivateAddress(ip)) return false;
             return true;
-        }
-
-        /// <summary>
-        /// 拿一个可用于查询风险画像的出口地址。
-        /// 优先用手上已有的（省一次网络往返），不可用才重新探测。
-        /// </summary>
-        internal static string RiskAddress(ExitInfo exit)
-        {
-            if (exit != null && IsExitAddress(exit.Ip)) return exit.Ip;
-            return QueryIpOnly();
         }
 
         // 只查 IP
@@ -1162,97 +986,6 @@ namespace V2rayNSwitch
             return v as Dictionary<string, object>;
         }
 
-        // HttpWebRequest 默认走 WebRequest.DefaultWebProxy，而后者在 IE 设置里启用了
-        // 「自动检测设置」时会去试 WPAD，白白等 2~5 秒。
-        // 实测：PowerShell 的 Invoke-WebRequest 从 ipinfo 拿 IP 只要 813ms，
-        // 而默认配置的 HttpWebRequest 要 5 秒以上 —— 就是这个自动探测。
-        //
-        // 所以这里自己读注册表：有代理就用，没有就明确直连，不做自动探测。
-        static IWebProxy _cachedProxy;
-        static bool _proxyResolved;
-        static readonly object _proxyLock = new object();
-
-        /// <summary>代理缓存失效（SetSystemProxy 改完注册表后调用）</summary>
-        public static void InvalidateProxyCache()
-        {
-            lock (_proxyLock)
-            {
-                _proxyResolved = false;
-                _cachedProxy = null;
-            }
-        }
-
-        /// <summary>
-        /// 解析注册表里的 ProxyServer。
-        ///
-        /// 两种写法都要支持：
-        ///   · 单协议：127.0.0.1:30808
-        ///   · 多协议：http=127.0.0.1:30808;https=127.0.0.1:30808
-        ///     （原实现直接 new WebProxy("http://" + server) 会因分号/等号抛异常）
-        /// </summary>
-        static string ParseProxyServer(string server)
-        {
-            if (string.IsNullOrEmpty(server)) return null;
-            server = server.Trim();
-            if (server.Length == 0) return null;
-
-            // 多协议形式（含 '=' 或以 http=/https= 开头）：拆 ';' 取 http or https
-            if (server.IndexOf('=') >= 0)
-            {
-                string httpVal = null, httpsVal = null;
-                foreach (var part in server.Split(';'))
-                {
-                    var p = part.Trim();
-                    if (p.Length == 0) continue;
-                    var eq = p.IndexOf('=');
-                    if (eq <= 0) continue;
-                    var k = p.Substring(0, eq).Trim().ToLowerInvariant();
-                    var v = p.Substring(eq + 1).Trim();
-                    if (v.Length == 0) continue;
-                    if (k == "https") httpsVal = v;
-                    else if (k == "http") httpVal = v;
-                }
-                var pick = httpsVal ?? httpVal;
-                if (string.IsNullOrEmpty(pick)) return null;
-                return pick.IndexOf("://") >= 0 ? pick : "http://" + pick;
-            }
-
-            return server.IndexOf("://") >= 0 ? server : "http://" + server;
-        }
-
-        public static IWebProxy GetExplicitProxy()
-        {
-            lock (_proxyLock)
-            {
-                if (_proxyResolved) return _cachedProxy;
-                _proxyResolved = true;
-
-                try
-                {
-                    using (var key = Registry.CurrentUser.OpenSubKey(
-                        @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
-                    {
-                        if (key != null)
-                        {
-                            var enable = key.GetValue("ProxyEnable");
-                            var server = key.GetValue("ProxyServer") as string;
-
-                            if (enable != null && ToIntSafe(enable) != 0 && !string.IsNullOrEmpty(server))
-                            {
-                                var parsed = ParseProxyServer(server);
-                                if (!string.IsNullOrEmpty(parsed))
-                                    _cachedProxy = new WebProxy(parsed);
-                            }
-                        }
-                    }
-                }
-                catch { }
-
-                return _cachedProxy;   // null 表示直连
-            }
-        }
-
-
         public static string HttpGet(string url, int timeoutMs)
         {
             return HttpGet(url, timeoutMs, false);
@@ -1296,21 +1029,6 @@ namespace V2rayNSwitch
         /// 只有 Scamalytics 这种风控站点用得到 —— 它们现在允许 curl 默认 UA，
         /// 但随时可能加规则。带一个浏览器 UA 成本是 0，少一类未来故障。
         /// </summary>
-        /// <summary>URL 的主机是否是本机回环（127.0.0.1 / localhost / ::1）</summary>
-        static bool IsLoopbackUrl(string url)
-        {
-            try
-            {
-                var u = new Uri(url);
-                var h = u.Host.Trim('[', ']');
-                if (string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase)) return true;
-                if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
-                if (string.Equals(h, "::1", StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
-            }
-            catch { return false; }
-        }
-
         public static string HttpGet(string url, int timeoutMs, bool forceV6, string userAgent)
         {
             // ---- 用系统 curl.exe，不用 .NET 的 HTTP 栈 ----
@@ -1352,7 +1070,7 @@ namespace V2rayNSwitch
             args.Append("--max-time ").Append(Math.Max(1, (timeoutMs + 999) / 1000)).Append(' ');
             args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
             if (forceV6) args.Append("-6 ");
-            if (IsLoopbackUrl(url)) args.Append("--noproxy * ");
+            if (Util.IsLoopbackUrl(url)) args.Append("--noproxy * ");
             if (!string.IsNullOrEmpty(userAgent))
                 args.Append("-A ").Append(Util.QuoteArgument(userAgent.Replace("\"", "'"))).Append(' ');
             args.Append(Util.QuoteArgument(url));
@@ -1376,61 +1094,6 @@ namespace V2rayNSwitch
             return output;
         }
 
-        /// <summary>
-        /// 发任意 HTTP 方法。目前只有 Clash 的控制接口用得到（PUT /proxies/{group}）。
-        ///
-        /// body 先写临时文件再用 `--data-binary @文件` 传，**不拼到命令行里** ——
-        /// 节点名大量带中文、空格和各种符号，JSON 里还有引号，
-        /// 走命令行参数的转义规则（PowerShell/cmd 各一套）出问题极难排查。
-        /// </summary>
-        public static string HttpSend(string method, string url, string body, string bearer, int timeoutMs)
-        {
-            var curl = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
-            if (!File.Exists(curl))
-                throw new WebException("找不到 curl.exe（需要 Windows 10 1803+）");
-
-            var args = new StringBuilder();
-            args.Append("-sS --compressed ");
-            args.Append("--max-time ").Append(Math.Max(1, (timeoutMs + 999) / 1000)).Append(' ');
-            args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
-            if (IsLoopbackUrl(url)) args.Append("--noproxy * ");
-            if (!string.IsNullOrEmpty(method) && method != "GET")
-                args.Append("-X ").Append(method).Append(' ');
-            if (!string.IsNullOrEmpty(bearer))
-                args.Append("-H ").Append(Util.QuoteArgument("Authorization: Bearer " + bearer)).Append(' ');
-
-            string tmp = null;
-            try
-            {
-                if (body != null)
-                {
-                    tmp = Path.Combine(Path.GetTempPath(), "cs-http-" + Guid.NewGuid().ToString("N") + ".json");
-                    File.WriteAllText(tmp, body, new UTF8Encoding(false));
-                    args.Append("-H ").Append(Util.QuoteArgument("Content-Type: application/json")).Append(' ');
-                    args.Append("--data-binary ").Append(Util.QuoteArgument("@" + tmp)).Append(' ');
-                }
-                args.Append(Util.QuoteArgument(url));
-
-                string stderr;
-                int exitCode;
-                bool timedOut;
-                var output = Util.Run(curl, args.ToString(), timeoutMs + 1500,
-                                     out stderr, out exitCode, out timedOut);
-                if (timedOut)
-                    throw new WebException("请求超时: " + url);
-                if (exitCode != 0)
-                    throw new WebException(string.IsNullOrEmpty(stderr)
-                        ? "curl 退出码 " + exitCode
-                        : Util.Truncate(stderr.Trim(), 120));
-                return output;
-            }
-            finally
-            {
-                if (tmp != null) { try { File.Delete(tmp); } catch { } }
-            }
-        }
-
         // 注册表值可能是 string / int / long / byte[]，Convert 遇到不认识的就抛
         static int ToIntSafe(object v)
         {
@@ -1440,12 +1103,6 @@ namespace V2rayNSwitch
             if (v is bool) return (bool)v ? 1 : 0;
             int r;
             return int.TryParse(Convert.ToString(v), out r) ? r : 0;
-        }
-
-        static string Truncate(string s, int n)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            return s.Length <= n ? s : s.Substring(0, n) + "…";
         }
 
         // =================================================================
@@ -1505,11 +1162,15 @@ namespace V2rayNSwitch
                 {
                     // 开分路：国内域名走 DomesticServers，其他走 ForeignServers（加密）
                     dns["SplitDnsEnabled"] = true;
-                    if (!HasValue(dns, "DomesticServers"))
+                    if (!V2Config.HasValue(dns, "DomesticServers"))
                         dns["DomesticServers"] = "223.5.5.5, 119.29.29.29";
-                    if (!HasValue(dns, "ForeignServers"))
+                    if (!V2Config.HasValue(dns, "ForeignServers"))
                         dns["ForeignServers"] = "https://dns.google/dns-query, https://1.1.1.1/dns-query";
-                    dns["Servers"] = V2DnsForeign;
+                    // ⚠ 不能把 VeloDNSItem.Servers 改成 DoH —— 实测那样 v2rayN 起不来内核。
+                    // 仅在缺失或已被旧版本写成 DoH URL 时写回明文基础 DNS，其余保留用户原值。
+                    var curServers = V2Config.GetStr(dns, "Servers", "");
+                    if (string.IsNullOrWhiteSpace(curServers) || CodexEnv.IsDoHUrlList(curServers))
+                        dns["Servers"] = V2DnsDomestic;
                 }
                 else
                 {
@@ -1576,19 +1237,6 @@ namespace V2rayNSwitch
 
         /// <summary>分路 DNS 的海外 DNS 串（加密）</summary>
         public static readonly string V2DnsForeign = "https://dns.google/dns-query, https://1.1.1.1/dns-query";
-
-        static bool HasValue(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return d != null && d.TryGetValue(key, out v) && v != null
-                   && !string.IsNullOrEmpty(v.ToString());
-        }
-
-        // 保留旧名字：还有调用点（RunSwitch / 按钮）没改
-        public static bool WriteClashConfig(SwitchMode mode, Action<string> log)
-        {
-            return WriteV2Config(mode, log);
-        }
 
         // =================================================================
         // 系统时区
@@ -1710,7 +1358,25 @@ namespace V2rayNSwitch
 
         // 推荐档位（默认选中）
 
-        // 读当前生效的 WebRTC 策略（取第一个有值的浏览器）
+        // 读当前生效的 WebRTC 策略（只读 HKLM，不需要管理员权限；取第一个有值的浏览器）
+        public static WebRtcMode ReadWebRtcPolicy()
+        {
+            foreach (var root in ChromiumPolicyRoots)
+            {
+                try
+                {
+                    using (var key = Registry.LocalMachine.OpenSubKey(root, false))
+                    {
+                        if (key == null) continue;
+                        var v = key.GetValue(WebRtcPolicyName) as string;
+                        if (!string.IsNullOrWhiteSpace(v))
+                            return ValueToWebRtcMode(v.Trim());
+                    }
+                }
+                catch { }
+            }
+            return WebRtcMode.Off;
+        }
 
         // 应用 WebRTC 策略到所有已安装的 Chromium 浏览器
         public static bool ApplyWebRtcPolicy(WebRtcMode mode, Action<string> log)
@@ -1755,7 +1421,7 @@ namespace V2rayNSwitch
                 }
                 catch (Exception ex)
                 {
-                    failed.Add(ShortBrowserName(root) + "(" + Truncate(ex.Message, 30) + ")");
+                    failed.Add(ShortBrowserName(root) + "(" + Util.Truncate(ex.Message, 30) + ")");
                 }
             }
 
@@ -1966,48 +1632,12 @@ namespace V2rayNSwitch
 
                 case RestoreTarget.Dns:
                     log("还原 v2rayN DNS → 国内");
-                    return WriteClashConfig(SwitchMode.Local, log);
+                    return WriteV2Config(SwitchMode.Local, log);
 
                 default:
                     log("未知的还原目标");
                     return false;
             }
-        }
-
-        /// <summary>
-        /// 只开关 TUN（不动 DNS）。
-        ///
-        /// v2rayN 这边要改两处：
-        ///   · guiNConfig.json 的 TunModeItem.EnableTun（GUI 的设置）
-        ///   · 然后让 v2rayN 重载 —— 它自己会把 guiNConfig 翻译成
-        ///     binConfigs\config.json 的 [Tun] enable。
-        ///
-        /// **我们没有自动重启 v2rayN**。杀它再拉起来风险大（它管着节点和
-        /// 订阅），而且用户可能正开着别的操作。所以这里只改设置 + 明确告知。
-        /// </summary>
-        public static bool SetTunOnly(bool enable, Action<string> log)
-        {
-            string err;
-            var ok = V2Config.WriteGui(raw =>
-            {
-                var tun = V2Config.EnsureDict(raw, "TunModeItem");
-                tun["EnableTun"] = enable;
-                if (enable)
-                {
-                    if (!tun.ContainsKey("AutoRoute")) tun["AutoRoute"] = true;
-                }
-            }, out err);
-
-            if (!ok)
-            {
-                log("改 TUN 设置失败: " + err);
-                return false;
-            }
-
-            log("  TUN 设置 → " + (enable ? "开启" : "关闭"));
-            log("  （已写入 guiNConfig.json。v2rayN 需要重载内核才生效 ——");
-            log("    在 v2rayN 界面里切一次模式，或点「重启内核」）");
-            return true;
         }
 
         // 开关系统代理（WinINET）
@@ -2043,8 +1673,6 @@ namespace V2rayNSwitch
 
                 // 通知系统设置已变（否则部分程序不刷新）
                 RefreshWinInet();
-                // 改完注册表缓存就过期了，否则 GetExplicitProxy 永远返回旧值
-                InvalidateProxyCache();
                 return true;
             }
             catch (Exception ex)
@@ -2097,12 +1725,6 @@ namespace V2rayNSwitch
             catch { }
 
             return 30808;
-        }
-
-        // 保留旧名字（兼容老调用方），转发到新实现。
-        public static int FindClashMixedPort()
-        {
-            return FindV2rayPort();
         }
 
         [System.Runtime.InteropServices.DllImport("wininet.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
@@ -2182,7 +1804,7 @@ namespace V2rayNSwitch
             var output = Util.Run("tzutil.exe", "/s \"" + winId + "\"", 15000);
             if (!string.IsNullOrEmpty(output) && output.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                log("tzutil 失败: " + Truncate(output, 80));
+                log("tzutil 失败: " + Util.Truncate(output, 80));
                 return false;
             }
 
@@ -2618,7 +2240,7 @@ namespace V2rayNSwitch
         // ⚠ 实测：velocore 的 TUN 网卡叫 "Velo"、描述 "Velo Tunnel"，
         //   而它的 NetworkInterfaceType 是 **53**（未在 .NET 枚举里定义），
         //   既不是 Tunnel 也不是 Ethernet —— 所以不能只靠 type 判断。
-        static bool IsTunLike(NetworkInterface ni)
+        internal static bool IsTunLike(NetworkInterface ni)
         {
             if (ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return true;
             var n = ni.Name ?? "";
@@ -2835,36 +2457,6 @@ namespace V2rayNSwitch
             }
         }
 
-        // =================================================================
-        // 重启 Clash
-        // =================================================================
-        /// <summary>
-        /// 「重启内核」—— 在 v2rayN 里这件事**不需要我们做**。
-        ///
-        /// 旧项目（Clash Plus）必须重启：改 config.yaml 后内核不重读。
-        ///
-        /// v2rayN 不一样：
-        ///   · 我们只改 guiNConfig.json（v2rayN GUI 的设置）
-        ///   · v2rayN 自己在**切模式 / 重载**时把设置翻译成 binConfigs\config.json
-        ///   · 它还支持热更新（PATCH /configs 直接生效，不需要重启）
-        ///
-        /// 而且**杀 v2rayN 风险大**：它管着节点列表、订阅、当前选中状态，
-        /// 而且它是以管理员权限跑的（普通 Kill 杀不掉）。
-        ///
-        /// 所以这里只提示用户该做什么，不动进程。
-        /// </summary>
-        public static void RestartClash(SwitchMode mode, Action<string> log)
-        {
-            log("");
-            log("  v2rayN 不需要重启内核 —— 本程序只改了它的 GUI 设置");
-            log("  （guiNConfig.json）。让 v2rayN 重新加载：");
-            log("    · 在 v2rayN 界面里切一次模式（规则 ↔ 全局 ↔ 直连），或者");
-            log("    · 右键托盘图标 → 「重启内核」");
-            log("");
-            log("  也可以用本程序的「应用（不重载）」—— 它会直接走控制接口改，");
-            log("  那样立刻生效，不用碰 v2rayN 的界面。");
-        }
-
         public class StatusInfo
         {
             public string ClashExe = "";
@@ -3079,7 +2671,7 @@ namespace V2rayNSwitch
                     s.NodeCount = grp.All == null ? 0 : grp.All.Count;
                 }
             }
-            catch (Exception ex) { s.Dns = "(读取失败: " + Truncate(ex.Message, 40) + ")"; }
+            catch (Exception ex) { s.Dns = "(读取失败: " + Util.Truncate(ex.Message, 40) + ")"; }
 
             // TUN 网卡
             //
@@ -3240,7 +2832,7 @@ namespace V2rayNSwitch
             // 写配置失败 → **停在这里**。后面几步会改系统时区/浏览器语言/网卡 DNS，
             // 配置没写成却继续往下跑，会留下一套「半改」的状态 —— 更糟的是
             // 界面还会说「完成」。所以直接回 false（PR #2 的行为）。
-            if (!WriteClashConfig(mode, log))
+            if (!WriteV2Config(mode, log))
             {
                 log("========== 已停止，未执行第 3 至 5 步 ==========");
                 return false;
@@ -3301,17 +2893,9 @@ namespace V2rayNSwitch
                 log("  [OK] 浏览器语言已恢复跟随系统");
             }
 
-            // ---- 5. 让 v2rayN 重载 ----
+            // ---- 5. 完成 ----
             log("");
-            log("[5/5] 让 v2rayN 重载配置");
-            if (opts.SkipRestart)
-            {
-                log("  已跳过 —— 需要你自己在 v2rayN 界面里切一次模式让配置生效");
-            }
-            else
-            {
-                RestartClash(mode, log);
-            }
+            log("[5/5] 已通过控制接口热切换 TUN 与系统代理（未重启 v2rayN）");
 
             log("");
             log("========== 完成 ==========");
@@ -3596,15 +3180,13 @@ namespace V2rayNSwitch
                     return;
                 }
 
-                // ---- Codex 使用环境（ip.net.coffee/gpt/codex.html 的 11 项里能自动化的）----
+                // ---- Codex 使用环境（ip.net.coffee/gpt/codex.html 的 11 项全覆盖，全程不重启 v2rayN）----
                 //
-                //   --codex-status  只读：看当前 guiNConfig 是不是已经配好
-                //   --codex-setup   写入 + 重启 v2rayN + 校验 config.json
-                //   --codex-undo    恢复最近一次设置前的配置和物理 IPv6 状态
-                //
-                // 覆盖：TLS 指纹 chrome / QUIC auto / OpenAI 分流（21 条域名）/
-                //       分路 DNS（foreign via=proxy）/ 禁 IPv6（TUN 侧 + 管理员时物理网卡）
-                if (a == "--codex-status" || a == "--codex-setup" || a == "--codex-undo")
+                //   --codex-status  只读：看 guiNConfig + binConfigs\config.json + 回滚快照
+                //   --codex-check   只读：完整 11 项实测体检（IP质量/稳定性/TCP/WebRTC/指纹/DNS泄露/IPv6/3端点连通/优先级/复用/并发/路径）
+                //   --codex-setup   无重启一键热应用（写 guiNConfig + config.json + velo-nodes.conf + 热重载 velocore + WebRTC/IPv6）
+                //   --codex-undo    无重启回滚最近一次设置前的配置、WebRTC 和物理 IPv6 状态
+                if (a == "--codex-status" || a == "--codex-check" || a == "--codex-setup" || a == "--codex-undo")
                 {
                     TryAttachConsole();
                     Core.Initialize();
@@ -3612,16 +3194,56 @@ namespace V2rayNSwitch
                     if (a == "--codex-status")
                     {
                         var cs = CodexEnv.Inspect();
+                        var rt = CodexEnv.InspectRuntime(true);
+                        var webrtc = Core.ReadWebRtcPolicy();
                         Console.WriteLine();
-                        Console.WriteLine("  Codex 环境（读 guiNConfig.json）");
+                        Console.WriteLine("  Codex 环境（guiNConfig.json）");
                         Console.WriteLine("  " + cs.Summary());
+                        if (rt.BinExists)
+                        {
+                            Console.WriteLine();
+                            Console.WriteLine("  运行配置（binConfigs\\config.json + velo-nodes.conf）");
+                            Console.WriteLine("  " + rt.Summary());
+                        }
+                        else
+                        {
+                            Console.WriteLine();
+                            Console.WriteLine("  运行配置：未找到 binConfigs\\config.json（v2rayN 可能尚未生成）");
+                        }
+                        Console.WriteLine("  WebRTC 策略：" + (webrtc == Core.WebRtcMode.DisableNonProxiedUdp
+                            ? "[✓] disable_non_proxied_udp" : "[ ] " + webrtc + "（建议 disable_non_proxied_udp）"));
+                        Console.WriteLine("  回滚快照：" + (CodexEnv.HasUndoSnapshot() ? "已有（可 --codex-undo）" : "无"));
                         Console.WriteLine();
-                        Console.WriteLine("  说明：这一行只看 guiNConfig。要确认 v2rayN 真把配置");
-                        Console.WriteLine("        落进 binConfigs\\config.json，跑一次 --codex-setup。");
+                        if (cs.ReadFailed)
+                        {
+                            Console.WriteLine("  读取 guiNConfig.json 失败：" + cs.ReadError);
+                            Console.WriteLine();
+                            Environment.ExitCode = 1;
+                            return;
+                        }
+                        bool synced = !rt.BinExists || rt.AllOk;
+                        if (cs.AllOk && synced)
+                            Console.WriteLine("  已经是 Codex 环境" + (rt.BinExists ? "（配置与运行文件一致）" : ""));
+                        else if (cs.AllOk)
+                            Console.WriteLine("  guiNConfig 已配好，但 binConfigs\\config.json 尚未同步 —— 跑 --codex-setup 热应用（不重启 v2rayN）");
+                        else
+                            Console.WriteLine("  还没配全 —— 跑 --codex-setup（不重启 v2rayN）");
                         Console.WriteLine();
-                        Console.WriteLine("  " + (cs.AllOk ? "已经是 Codex 环境" : "还没配全 —— 跑 --codex-setup"));
+                        Environment.ExitCode = (cs.AllOk && synced) ? 0 : 2;
+                        return;
+                    }
+
+                    if (a == "--codex-check")
+                    {
                         Console.WriteLine();
-                        Environment.ExitCode = cs.AllOk ? 0 : 2;
+                        Console.WriteLine("  正在执行 Codex 11 项完整环境体检（只读，不重启 v2rayN）…");
+                        Console.WriteLine();
+                        var report = CodexCheck.Run(delegate(string m) { Console.WriteLine("  " + m); });
+                        var text = report.Format();
+                        Console.WriteLine(text);
+                        var outPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "codex-check.txt");
+                        Core.SafeWrite(outPath, text);
+                        Environment.ExitCode = report.FailCount == 0 ? 0 : 2;
                         return;
                     }
 
@@ -3632,12 +3254,12 @@ namespace V2rayNSwitch
                         return;
                     }
 
-                    // --codex-setup：写配置 + 重启 v2rayN
+                    // --codex-setup：全程不停止、不重启 v2rayN，热重载生效
                     if (!Core.IsElevated())
                     {
                         Console.WriteLine();
-                        Console.WriteLine("  [!] 当前不是管理员 —— v2rayN 是管理员进程，");
-                        Console.WriteLine("      停它需要 UAC（运行时可能弹窗）。");
+                        Console.WriteLine("  [i] 当前不是管理员 —— v2rayN / velocore 配置仍会直接热应用（无需 UAC），");
+                        Console.WriteLine("      仅跳过物理网卡 IPv6 和浏览器 WebRTC 注册表策略。");
                         Console.WriteLine();
                     }
                     bool ok = CodexEnv.Apply(delegate(string m) { Console.WriteLine("  " + m); });
@@ -3773,36 +3395,11 @@ namespace V2rayNSwitch
                     Environment.ExitCode = cross.LevelValue >= 2 ? 2 : 0;
                     return;
                 }
-                if (a == "--node-scan" || a == "--node-scan-enable")
+                if (a == "--node-scan")
                 {
                     TryAttachConsole();
                     Core.Initialize();
 
-                    if (a == "--node-scan-enable")
-                    {
-                        string sec;
-                        Console.WriteLine();
-                        if (ClashApi.EnableEndpoint(m => Console.WriteLine("  " + m), out sec))
-                        {
-                            var ep = ClashApi.Read();
-                            Console.WriteLine("  v2rayN 控制接口本来就开着（v2rayN 生成 config.json 时");
-                            Console.WriteLine("  会写 api-listen，不用手工打开）：");
-                            Console.WriteLine("    控制接口: " + (ep != null ? ep.Base : "(未读到)"));
-                            Console.WriteLine();
-                            Console.WriteLine("  不需要重启 —— 直接跑 --node-scan 就行。");
-                            Environment.ExitCode = 0;
-                        }
-                        else
-                        {
-                            Console.WriteLine("  连不上 v2rayN 控制接口 —— 确认 v2rayN 正在运行");
-                            Environment.ExitCode = 1;
-                        }
-                        return;
-                    }
-
-                    // v2rayN 的节点在 binConfigs\velo-nodes.conf（ini），
-                    // 而且多是 masque / mieru —— mihomo 不认那些协议。
-                    // 所以必须走**控制接口**（把 API 路径提到前面）。
                     var scan = NodeScan.Run(m => Console.WriteLine("  " + m));
                     var dump = NodeScan.Format(scan);
                     Console.WriteLine();
@@ -3811,8 +3408,6 @@ namespace V2rayNSwitch
                     var fp = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-scan.txt");
                     Core.SafeWrite(fp, dump);
 
-                    // 同时存一份到 LOCALAPPDATA（结构化 JSON + 文本），
-                    // 下次启动 / --node-scan-last 可以直接看，不用重跑。
                     string saveErr;
                     if (scan.Ok)
                     {
@@ -3843,23 +3438,6 @@ namespace V2rayNSwitch
                     Console.WriteLine("  " + NodeScanStore.Summary(rep));
                     Console.WriteLine(NodeScanStore.Format(rep));
                     Environment.ExitCode = 0;
-                    return;
-                }
-                if (a == "--node-test")
-                {
-                    TryAttachConsole();
-                    Core.Initialize();
-
-                    Console.WriteLine();
-                    var tr = NodeScan.Run(m => Console.WriteLine("  " + m));
-                    var dump2 = NodeScan.Format(tr);
-                    Console.WriteLine();
-                    Console.WriteLine(dump2);
-
-                    var fp2 = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "node-test.txt");
-                    Core.SafeWrite(fp2, dump2);
-
-                    Environment.ExitCode = tr.Ok ? 0 : 1;
                     return;
                 }
                 if (a == "--snapshot")
@@ -4134,14 +3712,14 @@ namespace V2rayNSwitch
                     Console.WriteLine("  V2rayNSwitch.exe --ip-risk [ip] 查询 IP 风险画像（机房/住宅/VPN/Tor，含 Scamalytics 交叉验证）");
                     Console.WriteLine("  V2rayNSwitch.exe --heat [ip]    查网段热度趋势（ip.net.coffee，近 14 天 /24 热度曲线）");
                     Console.WriteLine("  V2rayNSwitch.exe --scamalytics [ip]  只查 Scamalytics 欺诈分（第二数据源）");
-                    Console.WriteLine("  V2rayNSwitch.exe --node-test    节点体检：用配置文件里的凭据逐条实测出口 IP");
                     Console.WriteLine("  V2rayNSwitch.exe --node-scan    节点体检：逐条实测出口 IP，给出该用哪条");
                     Console.WriteLine("  V2rayNSwitch.exe --lang-status  查看浏览器语言当前是什么");
                     Console.WriteLine("  V2rayNSwitch.exe --lang-restore 浏览器语言恢复「跟随系统」（会先关浏览器）");
                     Console.WriteLine("  V2rayNSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
-                    Console.WriteLine("  V2rayNSwitch.exe --codex-status 看 Codex 环境（TLS指纹/QUIC auto/OpenAI分流/分路DNS/禁IPv6）");
-                    Console.WriteLine("  V2rayNSwitch.exe --codex-setup  一键设置 Codex 使用环境（会重启 v2rayN）");
-                    Console.WriteLine("  V2rayNSwitch.exe --codex-undo   回滚最近一次 Codex 设置（会重启 v2rayN）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-status 看 Codex 配置与运行同步状态（只读）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-check  跑 Codex 11 项完整体检（IP/稳定性/TCP/WebRTC/DNS/IPv6/3端点/并发/路径）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-setup  一键设置 Codex 使用环境（全程不停止不重启 v2rayN）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-undo   回滚最近一次 Codex 设置（全程不停止不重启 v2rayN）");
                     Console.WriteLine("  V2rayNSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
                     Console.WriteLine("  V2rayNSwitch.exe --settings     查看设置文件内容与 schema 版本");
@@ -4434,8 +4012,7 @@ namespace V2rayNSwitch
             var ex = Core.GetExitInfo();
             sw.Stop();
 
-            Console.WriteLine("  耗时 " + sw.ElapsedMilliseconds + " ms（取 IP " + ex.IpMs + " ms + 查位置 " + ex.GeoMs + " ms）" +
-                "  （代理设置: " + (Core.GetExplicitProxy() == null ? "直连" : "使用系统代理") + "）");
+            Console.WriteLine("  耗时 " + sw.ElapsedMilliseconds + " ms（取 IP " + ex.IpMs + " ms + 查位置 " + ex.GeoMs + " ms）");
             if (ex.Ok)
                 Console.WriteLine("  [OK] " + Core.MaskIp(ex.Ip) + "  " + ex.Country + " " + ex.City + "  " + ex.Timezone + "  [" + ex.Source + "]");
             else

@@ -344,12 +344,6 @@ namespace V2rayNSwitch
                 return rs;
             }
 
-            /// <summary>「疑似伪家宽」= 嫌疑清单 ≥ 2 条</summary>
-            public bool LooksLikeFakeResidential()
-            {
-                return FakeResidentialReasons().Count >= 2;
-            }
-
             /// <summary>支撑「真家宽」的正向信号（有就列出来，没帮上忙的就不列）</summary>
             public List<string> ResidentialGoodSignals()
             {

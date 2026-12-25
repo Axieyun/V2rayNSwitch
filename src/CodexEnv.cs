@@ -1,68 +1,100 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace V2rayNSwitch
 {
     /// <summary>
-    /// 「一键设置 Codex 使用环境」。
+    /// 「一键设置 Codex 使用环境」—— 全程不停止、不重启 v2rayN。
     ///
-    /// 内容来自 ip.net.coffee/gpt/codex.html《Codex 稳定使用指南：11 项关键配置》
-    /// 和同站 /gpt/site.html《Codex / ChatGPT 域名分流规则大全》。
+    /// 对齐 ip.net.coffee/gpt/codex.html《Codex 稳定使用指南：11 项关键配置》
+    /// 和 /gpt/site.html《Codex / ChatGPT 域名分流规则大全》：
     ///
-    /// ## 11 项里哪些能自动化、哪些只能提示
+    ///   1. 出口 IP（住宅/ISP）    → CodexCheck 实时评估（IpRisk + Scamalytics + CF GeoIP）
+    ///   2. IP 稳定性策略          → CodexCheck 24h 出口变动追踪（家宽可动、机房需固定）
+    ///   3. 强制 TCP / 远离 UDP    → VeloBlockQuic = "auto" + 浏览器 WebRTC 策略 disable_non_proxied_udp + 节点协议检查
+    ///   4. TLS 指纹像浏览器        → DefFingerprint = "chrome" + 热补丁 velo-nodes.conf
+    ///   5. DNS 必须走代理（DoH）  → SplitDnsEnabled = true + [DNS Server]/[DNS Rule] + 泄露实测
+    ///   6. 禁用 IPv6              → Tun/Clash 禁 IPv6 + [General] enable-ipv6=false + [Tun] ipv6=block + 物理网卡 IPv6
+    ///   7. ChatGPT/Codex 单独分流 → 21 条 OpenAI 域名规则热替换 + 3 端点连通实测
+    ///   8. 不混入智能分流          → 21 条规则置顶（高于 ChinaMax/GEOIP）+ 避免 direct 模式
+    ///   9. 保持连接复用            → Mux 并发 ≥ 1 + 全程不重启 v2rayN 不断长连接
+    ///  10. 控制并发请求            → CodexCheck 实时读 GET /connections 监控 OpenAI 活跃连接 ≤ 30
+    ///  11. 网络路径短且干净        → CodexCheck 亚洲/北美/绕欧路径评级 + api.openai.com 实测 RTT + 推荐节点
     ///
-    ///   1. 出口 IP（住宅/ISP）  —— 改不了。用「出口 IP 画像」看，本模块给一句提醒
-    ///   2. IP 稳定性            —— 改不了（家宽可动、机房要固定）
-    ///   3. 避免不必要的 QUIC    → CoreBasicItem.VeloBlockQuic = "auto"
-    ///                             （保留内核的按需判断，降低切节点时 DNS/UDP 一起被掐断的风险）
-    ///   4. TLS 指纹像浏览器      → CoreBasicItem.DefFingerprint = "chrome"
-    ///                             （实测：重启后 velo-nodes.conf 里每条节点多出 fingerprint="chrome"）
-    ///   5. DNS 走代理（DoH）    → VeloDNSItem.SplitDnsEnabled = true
-    ///                             （实测：重启后 config.json 多出
-    ///                              [DNS Server] foreign = ..., via=proxy
-    ///                              [DNS Rule]   FINAL,foreign）
-    ///                             ⚠ 不能把 VeloDNSItem.Servers 改成 DoH ——
-    ///                               实测那样 v2rayN 根本起不来内核（卡在起内核之前）！
-    ///   6. 禁用 IPv6            → TunModeItem.EnableIPv6Address = false
-    ///                             + ClashUIItem.EnableIPv6 = false
-    ///                             + 管理员时关物理网卡 IPv6（Ipv6.Disable(PhysicalOnly)）
-    ///                             （实测 config.json 的 [Tun] ipv6 = block）
-    ///   7. ChatGPT 单独分流      → CoreBasicItem.VeloRoutingRules 最前面插 OpenAI 域名规则
-    ///                             （幂等；实测重启后 config.json 的 [Rule] 前 12 条就是它们）
-    ///   8. 不混入智能分流        → 同 7：规则放最前，后面的 ChinaMax / GEOIP,CN 抢不走
-    ///   9. 连接复用              → Mux4RayItem.Concurrency 保持 ≥ 1（默认 8，本来就有）
-    ///  10. 控制并发              → 只提示（单 IP 并发 ≤ 5）
-    ///  11. 路径短且干净          → 只提示（用「节点体检」挑延迟低的）
+    /// ## 全程不停止、不重启 v2rayN 的热应用机制
     ///
-    /// ## 为什么要重启整个 v2rayN（而不是点「重启服务」）
-    ///
-    /// 实测（2026-12-24）：
-    ///   · 改完 guiNConfig.json 后点 v2rayN 的「重启服务」→ 只重启内核，
-    ///     **config.json 不会重新生成**：block-quic 还是 auto、规则没变、指纹没变
-    ///   · **完整重启 v2rayN**（结束进程再启动）→ 它按 guiNConfig 重新生成
-    ///     config.json，所有改动才落进内核配置
-    ///
-    /// 所以顺序是「停 v2rayN → 写 guiNConfig → 起 v2rayN → 等内核 → 校验 config.json」。
-    /// v2rayN 是管理员进程，非管理员要 taskkill 它必须走 runas。
+    ///   1. 原子保存回滚快照（guiNConfig + binConfigs\config.json + velo-nodes.conf + IPv6 + WebRTC）
+    ///   2. 原子写入 guiNConfig.json（保证后续重启持久化）
+    ///   3. 原子补丁 binConfigs\velo-nodes.conf（所有节点补齐 fingerprint="chrome"）
+    ///   4. 原子补丁 binConfigs\config.json（[General]/[Rule]/[DNS Server]/[DNS Rule]/[Tun]）
+    ///   5. 调运行中 velocore 的 PUT /configs?force=true 热重载路由表与节点指纹，
+    ///      并按需 PATCH /configs 热启用 TUN / 退出 direct 模式，完全不停止也不重启 v2rayN。
+    ///      若存在内核启动期字段（如 block-quic / dns-rules）已落盘待下次自然重启生效，明确提示。
+    ///   6. 管理员权限下顺手应用 WebRTC 防 UDP 泄露策略与物理网卡 IPv6 关闭，并刷新系统 DNS 缓存。
     /// </summary>
     internal static class CodexEnv
     {
-        // auto 让 velocore 自己按节点能力判断，避免把所有 UDP/HTTP3 路径硬切断。
-        // 报告中记录过「设置后切节点整网卡住」，因此这里不再默认全局 on。
+        // auto 让 velocore 按节点能力判断，避免切节点时把 UDP/HTTP3 路径硬切断。
         public const string RecommendedQuicMode = "auto";
+
+        static int _busy;
+        public static bool Running { get { return Interlocked.CompareExchange(ref _busy, 0, 0) != 0; } }
+
+        static readonly object _cacheLock = new object();
+        static string _guiCachePath;
+        static long _guiCacheTicks;
+        static long _guiCacheLen;
+        static Status _guiCacheStatus;
+
+        static string _rtCacheBinPath;
+        static long _rtCacheBinTicks;
+        static long _rtCacheBinLen;
+        static string _rtCacheNodesPath;
+        static long _rtCacheNodesTicks;
+        static long _rtCacheNodesLen;
+        static VerifyResult _rtCacheResult;
+
+        static readonly Regex FingerprintAttrRx =
+            new Regex(@"fingerprint\s*=\s*""[^""]*""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>清空状态缓存（写入配置 / 回滚后调用，下一次 Inspect 立即重读磁盘）</summary>
+        public static void InvalidateCache()
+        {
+            lock (_cacheLock)
+            {
+                _guiCachePath = null;
+                _guiCacheStatus = null;
+                _rtCacheBinPath = null;
+                _rtCacheNodesPath = null;
+                _rtCacheResult = null;
+            }
+        }
 
         static string BeforeSnapshotPath
         {
             get { return string.IsNullOrEmpty(V2Config.GuiConfigPath) ? null : V2Config.GuiConfigPath + ".codex-before"; }
         }
+        static string BeforeBinSnapshotPath
+        {
+            get { return string.IsNullOrEmpty(V2Config.BinConfigPath) ? null : V2Config.BinConfigPath + ".codex-before"; }
+        }
+        static string BeforeNodesSnapshotPath
+        {
+            get { return string.IsNullOrEmpty(V2Config.NodesConfPath) ? null : V2Config.NodesConfPath + ".codex-before"; }
+        }
         static string BeforeIpv6SnapshotPath
         {
             get { return string.IsNullOrEmpty(V2Config.GuiConfigPath) ? null : V2Config.GuiConfigPath + ".codex-before-ipv6"; }
         }
+        static string BeforeMetaSnapshotPath
+        {
+            get { return string.IsNullOrEmpty(V2Config.GuiConfigPath) ? null : V2Config.GuiConfigPath + ".codex-before-meta"; }
+        }
+
         /// <summary>OpenAI 自有/专用域名（对齐 v2fly geosite:openai，来自 ip.net.coffee/gpt/site.html）</summary>
         public static readonly string[] OpenAiRules = new string[]
         {
@@ -94,7 +126,7 @@ namespace V2rayNSwitch
             "DOMAIN-SUFFIX,browser-intake-datadoghq.com,proxy",
         };
 
-        /// <summary>幂等判断用的标记（缺了它就认为这条规则没写过）</summary>
+        /// <summary>幂等判断用的标记（保留兼容）</summary>
         public const string RuleMarker = "DOMAIN-SUFFIX,openai.com,proxy";
 
         // ===============================================================
@@ -103,11 +135,14 @@ namespace V2rayNSwitch
 
         public class Status
         {
+            public bool ReadFailed;    // guiNConfig.json 不可读 / 解析失败
+            public string ReadError = "";
             public bool Fingerprint;   // DefFingerprint = chrome
             public bool BlockQuic;     // VeloBlockQuic = auto/on/block
             public string QuicMode = "";
             public bool OpenAiRules;   // VeloRoutingRules 顶部完整放入 OpenAI 规则
-            public bool SplitDns;      // VeloDNSItem.SplitDnsEnabled = true
+            public bool SplitDns;      // VeloDNSItem.SplitDnsEnabled = true 且 ForeignServers 非空
+            public bool DnsServersSafe = true; // VeloDNSItem.Servers 不能写 DoH URL（否则内核起不来）
             public bool TunOn;         // TunModeItem.EnableTun = true
             public bool Ipv6Off;       // TunModeItem.EnableIPv6Address = false 且 ClashUIItem.EnableIPv6 = false
             public int MuxConcurrency; // Mux4RayItem.Concurrency
@@ -116,9 +151,29 @@ namespace V2rayNSwitch
             {
                 get
                 {
-                    return Fingerprint && BlockQuic
+                    return !ReadFailed && Fingerprint && BlockQuic
                         && string.Equals(QuicMode, RecommendedQuicMode, StringComparison.OrdinalIgnoreCase)
-                        && OpenAiRules && SplitDns && TunOn && Ipv6Off
+                        && OpenAiRules && SplitDns && DnsServersSafe && TunOn && Ipv6Off
+                        && MuxConcurrency >= 1;
+                }
+            }
+
+            public bool AnyConfigured
+            {
+                get
+                {
+                    return !ReadFailed && (Fingerprint || BlockQuic || OpenAiRules || SplitDns
+                        || TunOn || Ipv6Off || MuxConcurrency >= 1);
+                }
+            }
+
+            public bool IsLegacyQuicOnly
+            {
+                get
+                {
+                    return !ReadFailed && Fingerprint && BlockQuic
+                        && !string.Equals(QuicMode, RecommendedQuicMode, StringComparison.OrdinalIgnoreCase)
+                        && OpenAiRules && SplitDns && DnsServersSafe && TunOn && Ipv6Off
                         && MuxConcurrency >= 1;
                 }
             }
@@ -126,6 +181,9 @@ namespace V2rayNSwitch
             /// <summary>一行摘要（给 --codex-status / 日志用）</summary>
             public string Summary()
             {
+                if (ReadFailed)
+                    return "[✗] 读取 guiNConfig.json 失败" + (string.IsNullOrEmpty(ReadError) ? "" : "（" + ReadError + "）");
+
                 var sb = new StringBuilder();
                 sb.Append(Fingerprint ? "[✓] TLS指纹 chrome" : "[ ] TLS指纹 默认");
                 sb.Append("   ");
@@ -139,6 +197,7 @@ namespace V2rayNSwitch
                 sb.Append(OpenAiRules ? "[✓] OpenAI分流" : "[ ] OpenAI分流");
                 sb.Append("   ");
                 sb.Append(SplitDns ? "[✓] 分路DNS" : "[ ] 分路DNS");
+                if (!DnsServersSafe) sb.Append(" [!] 基础DNS含DoH");
                 sb.Append("   ");
                 sb.Append(TunOn ? "[✓] TUN 开" : "[ ] TUN 关");
                 sb.Append("   ");
@@ -149,13 +208,103 @@ namespace V2rayNSwitch
             }
         }
 
-        /// <summary>读 guiNConfig 看当前是否已经是 Codex 环境（只读，不动任何东西）</summary>
+        /// <summary>判断 DNS 服务器列表里是否包含 DoH URL（写进 VeloDNSItem.Servers 会阻断内核启动）</summary>
+        public static bool IsDoHUrlList(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+            return value.IndexOf("https://", StringComparison.OrdinalIgnoreCase) >= 0
+                || value.IndexOf("http://", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>判断一个主机名是否属于 21 条 OpenAI / Codex 专用域名范围（供并发统计使用）</summary>
+        public static bool IsOpenAiHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            var h = host.Trim().TrimEnd('.').ToLowerInvariant();
+            for (int i = 0; i < OpenAiRules.Length; i++)
+            {
+                var parts = OpenAiRules[i].Split(',');
+                if (parts.Length < 2) continue;
+                var kind = parts[0].Trim();
+                var dom = parts[1].Trim().ToLowerInvariant();
+                if (string.Equals(kind, "DOMAIN", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (h == dom) return true;
+                }
+                else
+                {
+                    if (h == dom || h.EndsWith("." + dom, StringComparison.Ordinal)) return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>校验正在运行的 velocore 路由表（GET /rules）是否将 21 条 OpenAI 规则放在最前面。</summary>
+        public static bool LiveRulesHaveOpenAiAtTop(List<VeloApi.RuleEntry> rules)
+        {
+            if (rules == null || rules.Count < OpenAiRules.Length) return false;
+            for (int i = 0; i < OpenAiRules.Length; i++)
+            {
+                var parts = OpenAiRules[i].Split(',');
+                if (parts.Length < 3) continue;
+                var e = rules[i];
+                if (e == null) return false;
+                if (!string.Equals(e.Type, parts[0], StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(e.Payload, parts[1], StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(e.Proxy, parts[2], StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+
+        static bool TryStat(string path, out long ticks, out long len)
+        {
+            ticks = 0; len = -1;
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return false;
+                ticks = fi.LastWriteTimeUtc.Ticks;
+                len = fi.Length;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>读 guiNConfig 看当前是否已经是 Codex 环境（只读，按文件 mtime+长度缓存）</summary>
         public static Status Inspect()
         {
+            return Inspect(false);
+        }
+
+        public static Status Inspect(bool forceRefresh)
+        {
+            var path = V2Config.GuiConfigPath;
+            long ticks, len;
+            bool exists = TryStat(path, out ticks, out len);
+
+            if (!forceRefresh && exists)
+            {
+                lock (_cacheLock)
+                {
+                    if (_guiCacheStatus != null
+                        && string.Equals(_guiCachePath, path, StringComparison.OrdinalIgnoreCase)
+                        && _guiCacheTicks == ticks
+                        && _guiCacheLen == len)
+                        return _guiCacheStatus;
+                }
+            }
+
             var s = new Status();
             string err;
             var g = V2Config.ReadGui(out err);
-            if (g == null) return s;
+            if (g == null)
+            {
+                s.ReadFailed = true;
+                s.ReadError = err ?? "无法读取配置";
+                return s;
+            }
 
             var basic = V2Config.GetDict(g.Raw, "CoreBasicItem");
             if (basic != null)
@@ -171,7 +320,12 @@ namespace V2rayNSwitch
             }
 
             var dns = V2Config.GetDict(g.Raw, "VeloDNSItem");
-            if (dns != null) s.SplitDns = V2Config.GetBool(dns, "SplitDnsEnabled", false);
+            if (dns != null)
+            {
+                s.SplitDns = V2Config.GetBool(dns, "SplitDnsEnabled", false)
+                    && V2Config.HasValue(dns, "ForeignServers");
+                s.DnsServersSafe = !IsDoHUrlList(V2Config.GetStr(dns, "Servers", ""));
+            }
 
             var tun = V2Config.GetDict(g.Raw, "TunModeItem");
             if (tun != null)
@@ -184,6 +338,17 @@ namespace V2rayNSwitch
 
             var mux = V2Config.GetDict(g.Raw, "Mux4RayItem");
             if (mux != null) s.MuxConcurrency = V2Config.GetInt(mux, "Concurrency", 0);
+
+            if (exists)
+            {
+                lock (_cacheLock)
+                {
+                    _guiCachePath = path;
+                    _guiCacheTicks = ticks;
+                    _guiCacheLen = len;
+                    _guiCacheStatus = s;
+                }
+            }
             return s;
         }
 
@@ -194,13 +359,22 @@ namespace V2rayNSwitch
                 || string.Equals(value, "block", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>要求 OpenAI 规则完整且连续地位于自定义规则最前面。</summary>
+        /// <summary>要求 OpenAI 规则完整且连续地位于自定义规则最前面（忽略前导空行和 # 注释）。</summary>
         static bool HasOpenAiRulesAtTop(string rules)
         {
             if (string.IsNullOrEmpty(rules)) return false;
             var lines = rules.Replace("\r", "").Split('\n');
             int first = 0;
-            while (first < lines.Length && string.IsNullOrWhiteSpace(lines[first])) first++;
+            while (first < lines.Length)
+            {
+                var trimmed = lines[first].Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("#", StringComparison.Ordinal))
+                {
+                    first++;
+                    continue;
+                }
+                break;
+            }
             if (first >= lines.Length) return false;
 
             for (int i = 0; i < OpenAiRules.Length; i++)
@@ -216,80 +390,395 @@ namespace V2rayNSwitch
         static string PutOpenAiRulesFirst(string rules)
         {
             var known = new HashSet<string>(OpenAiRules, StringComparer.OrdinalIgnoreCase);
+            var nl = (rules != null && rules.IndexOf("\r\n", StringComparison.Ordinal) >= 0) ? "\r\n" : "\n";
             var sb = new StringBuilder();
-            for (int i = 0; i < OpenAiRules.Length; i++) sb.Append(OpenAiRules[i]).Append('\n');
+            for (int i = 0; i < OpenAiRules.Length; i++) sb.Append(OpenAiRules[i]).Append(nl);
 
-            var lines = (rules ?? "").Replace("\r", "").Split('\n');
-            for (int i = 0; i < lines.Length; i++)
+            var rawLines = (rules ?? "").Replace("\r", "").Split('\n');
+            var rest = new List<string>();
+            for (int i = 0; i < rawLines.Length; i++)
             {
-                var line = lines[i].Trim();
-                if (line.Length == 0 || known.Contains(line)) continue;
-                sb.Append(lines[i]).Append('\n');
+                var trimmed = rawLines[i].Trim();
+                if (trimmed.Length > 0 && known.Contains(trimmed)) continue;
+                rest.Add(rawLines[i]);
+            }
+            int start = 0;
+            while (start < rest.Count && string.IsNullOrWhiteSpace(rest[start])) start++;
+            int end = rest.Count - 1;
+            while (end >= start && string.IsNullOrWhiteSpace(rest[end])) end--;
+            for (int i = start; i <= end; i++)
+                sb.Append(rest[i]).Append(nl);
+            return sb.ToString();
+        }
+
+        /// <summary>生成与 21 条 OpenAI 路由规则对应的 [DNS Rule] 列表（走 foreign DoH）。</summary>
+        public static string[] BuildOpenAiDnsRules()
+        {
+            var res = new string[OpenAiRules.Length];
+            for (int i = 0; i < OpenAiRules.Length; i++)
+            {
+                var parts = OpenAiRules[i].Split(',');
+                res[i] = parts.Length >= 2 ? (parts[0] + "," + parts[1] + ",foreign") : OpenAiRules[i];
+            }
+            return res;
+        }
+
+        /// <summary>
+        /// 给 velo-nodes.conf 里每条节点补齐/修正 fingerprint="chrome"（保留其他全部字段和行尾格式）。
+        /// </summary>
+        public static string PatchNodesFingerprint(string content, out int patched, out int total)
+        {
+            patched = 0;
+            total = 0;
+            if (string.IsNullOrEmpty(content)) return content ?? "";
+            var nl = content.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            bool trailingNl = content.EndsWith("\n", StringComparison.Ordinal);
+            var lines = content.Replace("\r", "").Split('\n');
+            int count = trailingNl && lines.Length > 0 && lines[lines.Length - 1].Length == 0
+                ? lines.Length - 1 : lines.Length;
+
+            var sb = new StringBuilder(content.Length + 512);
+            for (int i = 0; i < count; i++)
+            {
+                var raw = lines[i];
+                var trimmed = raw.Trim();
+                if (trimmed.Length == 0 || trimmed.StartsWith("#", StringComparison.Ordinal)
+                    || (trimmed.StartsWith("[", StringComparison.Ordinal) && trimmed.EndsWith("]", StringComparison.Ordinal))
+                    || trimmed.IndexOf('=') <= 0)
+                {
+                    sb.Append(raw);
+                }
+                else
+                {
+                    total++;
+                    var m = FingerprintAttrRx.Match(raw);
+                    if (m.Success)
+                    {
+                        if (string.Equals(m.Value.Replace(" ", ""), "fingerprint=\"chrome\"", StringComparison.OrdinalIgnoreCase))
+                        {
+                            sb.Append(raw);
+                        }
+                        else
+                        {
+                            sb.Append(FingerprintAttrRx.Replace(raw, "fingerprint=\"chrome\"", 1));
+                            patched++;
+                        }
+                    }
+                    else
+                    {
+                        sb.Append(raw.TrimEnd()).Append(", fingerprint=\"chrome\"");
+                        patched++;
+                    }
+                }
+                if (i < count - 1 || trailingNl) sb.Append(nl);
             }
             return sb.ToString();
         }
 
-        static string GetIniSection(string text, string sectionName)
+        class IniBlock
         {
-            if (string.IsNullOrEmpty(text)) return "";
-            var lines = text.Replace("\r", "").Split('\n');
-            var sb = new StringBuilder();
-            bool inside = false;
-            foreach (var raw in lines)
+            public string Header; // "" 表示段前内容，否则形如 "[General]"
+            public List<string> Lines = new List<string>();
+        }
+
+        static List<IniBlock> ParseIniBlocks(string text)
+        {
+            var src = text ?? "";
+            var rawLines = src.Replace("\r", "").Split('\n');
+            int lineCount = rawLines.Length;
+            if (lineCount > 0 && src.EndsWith("\n", StringComparison.Ordinal) && rawLines[lineCount - 1].Length == 0)
+                lineCount--;
+
+            var blocks = new List<IniBlock>();
+            var cur = new IniBlock { Header = "" };
+            blocks.Add(cur);
+            for (int i = 0; i < lineCount; i++)
             {
-                var line = raw.Trim();
-                if (line.StartsWith("[", StringComparison.Ordinal) && line.EndsWith("]", StringComparison.Ordinal))
+                var line = rawLines[i];
+                var t = line.Trim();
+                if (t.StartsWith("[", StringComparison.Ordinal) && t.EndsWith("]", StringComparison.Ordinal))
                 {
-                    if (inside) break;
-                    inside = string.Equals(line, sectionName, StringComparison.OrdinalIgnoreCase);
-                    continue;
+                    cur = new IniBlock { Header = t };
+                    blocks.Add(cur);
                 }
-                if (inside) sb.AppendLine(raw);
+                else cur.Lines.Add(line);
+            }
+            return blocks;
+        }
+
+        static IniBlock FindSection(List<IniBlock> blocks, string header)
+        {
+            for (int i = 0; i < blocks.Count; i++)
+                if (string.Equals(blocks[i].Header, header, StringComparison.OrdinalIgnoreCase))
+                    return blocks[i];
+            return null;
+        }
+
+        /// <summary>
+        /// 原地修补 binConfigs\config.json（velocore INI 格式）：
+        ///   [General]    block-quic = auto, enable-ipv6 = false, sniff = true（mode=direct → rule）
+        ///   [Rule]       21 条 OpenAI 规则置顶，保留原有其他规则
+        ///   [DNS Server] 确保 domestic 与 foreign (... via=proxy)
+        ///   [DNS Rule]   确保 21 条 OpenAI 域名走 foreign + FINAL,foreign
+        ///   [Tun]        enable = true, auto-route = true, ipv6 = block
+        /// 保留 [Host] / [Proxy] / [Proxy Group] 及所有其他未知键原样不动。
+        /// </summary>
+        public static string PatchBinConfig(string content)
+        {
+            var src = content ?? "";
+            var nl = src.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            var blocks = ParseIniBlocks(src);
+
+            // [General]
+            var gen = FindOrAddSection(blocks, "[General]");
+            UpsertIniKey(gen.Lines, "block-quic", RecommendedQuicMode);
+            UpsertIniKey(gen.Lines, "enable-ipv6", "false");
+            UpsertIniKey(gen.Lines, "sniff", "true");
+            var curMode = GetIniValueFromLines(gen.Lines, "mode");
+            if (string.Equals(curMode, "direct", StringComparison.OrdinalIgnoreCase))
+                UpsertIniKey(gen.Lines, "mode", "rule");
+
+            // [Rule]
+            var rule = FindOrAddSection(blocks, "[Rule]");
+            var ruleText = string.Join("\n", rule.Lines.ToArray());
+            if (!HasOpenAiRulesAtTop(ruleText))
+            {
+                var rebuilt = PutOpenAiRulesFirst(ruleText).Replace("\r", "").Split('\n');
+                rule.Lines.Clear();
+                for (int i = 0; i < rebuilt.Length; i++)
+                {
+                    if (i == rebuilt.Length - 1 && rebuilt[i].Length == 0) break;
+                    rule.Lines.Add(rebuilt[i]);
+                }
+            }
+
+            // [DNS Server]
+            var dnsSrv = FindOrAddSection(blocks, "[DNS Server]");
+            if (string.IsNullOrEmpty(GetIniValueFromLines(dnsSrv.Lines, "domestic")))
+                UpsertIniKey(dnsSrv.Lines, "domestic", "223.5.5.5, 119.29.29.29");
+            var curForeign = GetIniValueFromLines(dnsSrv.Lines, "foreign");
+            if (string.IsNullOrEmpty(curForeign))
+                UpsertIniKey(dnsSrv.Lines, "foreign", "https://dns.google/dns-query, https://1.1.1.1/dns-query, via=proxy");
+            else if (curForeign.IndexOf("via=proxy", StringComparison.OrdinalIgnoreCase) < 0)
+                UpsertIniKey(dnsSrv.Lines, "foreign", curForeign + ", via=proxy");
+
+            // [DNS Rule]
+            var dnsRule = FindOrAddSection(blocks, "[DNS Rule]");
+            PatchDnsRuleLines(dnsRule.Lines);
+
+            // [Tun]
+            var tun = FindOrAddSection(blocks, "[Tun]");
+            UpsertIniKey(tun.Lines, "enable", "true");
+            UpsertIniKey(tun.Lines, "auto-route", "true");
+            UpsertIniKey(tun.Lines, "ipv6", "block");
+
+            var sb = new StringBuilder(src.Length + 1024);
+            for (int b = 0; b < blocks.Count; b++)
+            {
+                var blk = blocks[b];
+                if (blk.Header.Length > 0)
+                {
+                    if (sb.Length > 0 && !sb.ToString().EndsWith(nl + nl, StringComparison.Ordinal))
+                        sb.Append(nl);
+                    sb.Append(blk.Header).Append(nl);
+                }
+                for (int i = 0; i < blk.Lines.Count; i++)
+                    sb.Append(blk.Lines[i]).Append(nl);
             }
             return sb.ToString();
+        }
+
+        static IniBlock FindOrAddSection(List<IniBlock> blocks, string header)
+        {
+            var existing = FindSection(blocks, header);
+            if (existing != null) return existing;
+            var nb = new IniBlock { Header = header };
+            blocks.Add(nb);
+            return nb;
+        }
+
+        static string GetIniValueFromLines(List<string> lines, string keyName)
+        {
+            if (lines == null) return "";
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var t = (lines[i] ?? "").Trim();
+                if (t.Length == 0 || t.StartsWith("#", StringComparison.Ordinal)) continue;
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                if (string.Equals(t.Substring(0, eq).Trim(), keyName, StringComparison.OrdinalIgnoreCase))
+                    return t.Substring(eq + 1).Trim().Trim('"');
+            }
+            return "";
+        }
+
+        static void UpsertIniKey(List<string> lines, string keyName, string value)
+        {
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var t = (lines[i] ?? "").Trim();
+                if (t.Length == 0 || t.StartsWith("#", StringComparison.Ordinal)) continue;
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                if (string.Equals(t.Substring(0, eq).Trim(), keyName, StringComparison.OrdinalIgnoreCase))
+                {
+                    lines[i] = keyName + " = " + value;
+                    return;
+                }
+            }
+            // 插在尾部空行之前，避免把段间空行挤乱
+            int insertAt = lines.Count;
+            while (insertAt > 0 && string.IsNullOrWhiteSpace(lines[insertAt - 1])) insertAt--;
+            lines.Insert(insertAt, keyName + " = " + value);
+        }
+
+        static void PatchDnsRuleLines(List<string> lines)
+        {
+            var openAiDns = BuildOpenAiDnsRules();
+            var openAiSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < openAiDns.Length; i++) openAiSet.Add(openAiDns[i].Replace(" ", ""));
+
+            var preservedHead = new List<string>();
+            var preservedTail = new List<string>();
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var raw = lines[i] ?? "";
+                var t = raw.Trim();
+                if (t.Length == 0) continue;
+                var compact = t.Replace(" ", "").Replace("\t", "");
+                if (openAiSet.Contains(compact)) continue;
+                if (compact.StartsWith("FINAL,", StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(compact, "DOMAIN-SUFFIX,cn,domestic", StringComparison.OrdinalIgnoreCase))
+                    preservedHead.Add(raw);
+                else
+                    preservedTail.Add(raw);
+            }
+
+            lines.Clear();
+            if (preservedHead.Count > 0)
+            {
+                for (int i = 0; i < preservedHead.Count; i++) lines.Add(preservedHead[i]);
+            }
+            else
+            {
+                lines.Add("DOMAIN-SUFFIX,cn,domestic");
+            }
+            for (int i = 0; i < openAiDns.Length; i++) lines.Add(openAiDns[i]);
+            for (int i = 0; i < preservedTail.Count; i++) lines.Add(preservedTail[i]);
+            lines.Add("FINAL,foreign");
+        }
+
+        static bool HasIniRuleLine(List<string> lines, string expectedNormalized)
+        {
+            if (lines == null) return false;
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var line = (lines[i] ?? "").Trim();
+                if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal)) continue;
+                var compact = line.Replace(" ", "").Replace("\t", "");
+                if (string.Equals(compact, expectedNormalized, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
 
         public static bool HasUndoSnapshot()
         {
-            var path = BeforeSnapshotPath;
-            return !string.IsNullOrEmpty(path) && File.Exists(path) && new FileInfo(path).Length > 0;
+            try
+            {
+                var path = BeforeSnapshotPath;
+                return !string.IsNullOrEmpty(path) && File.Exists(path) && new FileInfo(path).Length > 0;
+            }
+            catch { return false; }
         }
 
         // ===============================================================
-        // 一键设置
+        // 回滚快照（原子读写，覆盖 GUI + 运行配置 + 节点 + IPv6 + WebRTC）
         // ===============================================================
 
-        static bool EnsureUndoSnapshot(Action<string> log)
+        static bool EnsureUndoSnapshot(Action<string> log, out bool createdFresh)
         {
+            createdFresh = false;
             var gui = V2Config.GuiConfigPath;
             var snap = BeforeSnapshotPath;
             var v6snap = BeforeIpv6SnapshotPath;
+            var metaSnap = BeforeMetaSnapshotPath;
             if (string.IsNullOrEmpty(gui) || string.IsNullOrEmpty(snap)) return false;
-            if (File.Exists(snap) && new FileInfo(snap).Length > 0)
+            if (HasUndoSnapshot())
             {
-                if (log != null) log("  已保留之前的 Codex 回滚快照");
-                return true;
+                var existing = Util.ReadFile(snap);
+                if (!string.IsNullOrEmpty(existing) && Util.ParseJson(existing) != null)
+                {
+                    if (log != null) log("  已保留之前的 Codex 回滚快照");
+                    return true;
+                }
             }
 
             try
             {
-                File.Copy(gui, snap, false);
+                var content = File.ReadAllText(gui, Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(content) || Util.ParseJson(content) == null)
+                {
+                    if (log != null) log("  [!] 当前 guiNConfig.json 不是有效 JSON，已取消建立快照");
+                    return false;
+                }
+                if (!Util.WriteFileAtomic(snap, content))
+                {
+                    if (log != null) log("  [!] 写入回滚快照失败");
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(V2Config.BinConfigPath) && File.Exists(V2Config.BinConfigPath))
+                {
+                    var binText = Util.ReadFile(V2Config.BinConfigPath);
+                    if (binText != null) Util.WriteFileAtomic(BeforeBinSnapshotPath, binText);
+                }
+                if (!string.IsNullOrEmpty(V2Config.NodesConfPath) && File.Exists(V2Config.NodesConfPath))
+                {
+                    var nodesText = Util.ReadFile(V2Config.NodesConfPath);
+                    if (nodesText != null) Util.WriteFileAtomic(BeforeNodesSnapshotPath, nodesText);
+                }
+
                 var states = Ipv6.CapturePhysicalBindings();
                 var sb = new StringBuilder();
                 foreach (var pair in states)
                     sb.Append(pair.Key.Replace("\r", "").Replace("\n", "")).Append('\t')
                       .Append(pair.Value ? "1" : "0").AppendLine();
-                File.WriteAllText(v6snap, sb.ToString(), new UTF8Encoding(false));
-                if (log != null) log("  ✓ 已保存可回滚快照（配置 + 物理 IPv6 状态）");
+                if (!Util.WriteFileAtomic(v6snap, sb.ToString()))
+                {
+                    CleanupFreshSnapshot();
+                    if (log != null) log("  [!] 写入物理 IPv6 快照失败");
+                    return false;
+                }
+
+                var curWebRtc = Core.ReadWebRtcPolicy();
+                var meta = "webrtc=" + curWebRtc + "\n";
+                Util.WriteFileAtomic(metaSnap, meta);
+
+                createdFresh = true;
+                if (log != null) log("  ✓ 已保存可回滚快照（配置 + 节点 + 物理 IPv6 + WebRTC）");
                 return true;
             }
             catch (Exception ex)
             {
-                try { if (File.Exists(snap)) File.Delete(snap); } catch { }
-                try { if (File.Exists(v6snap)) File.Delete(v6snap); } catch { }
+                CleanupFreshSnapshot();
                 if (log != null) log("  [!] 建立回滚快照失败: " + ex.Message);
                 return false;
             }
+        }
+
+        static void CleanupFreshSnapshot()
+        {
+            SafeDelete(BeforeSnapshotPath);
+            SafeDelete(BeforeBinSnapshotPath);
+            SafeDelete(BeforeNodesSnapshotPath);
+            SafeDelete(BeforeIpv6SnapshotPath);
+            SafeDelete(BeforeMetaSnapshotPath);
+        }
+
+        static void SafeDelete(string path)
+        {
+            try { if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path); } catch { }
         }
 
         static Dictionary<string, bool> ReadIpv6Snapshot()
@@ -313,415 +802,641 @@ namespace V2rayNSwitch
             return result;
         }
 
-        /// <summary>恢复最近一次 Codex 设置前的配置和物理 IPv6 状态。</summary>
+        static bool TryReadMetaWebRtc(out Core.WebRtcMode mode)
+        {
+            mode = Core.WebRtcMode.Off;
+            var path = BeforeMetaSnapshotPath;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            try
+            {
+                foreach (var raw in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    var line = (raw ?? "").Trim();
+                    if (!line.StartsWith("webrtc=", StringComparison.OrdinalIgnoreCase)) continue;
+                    var val = line.Substring(7).Trim();
+                    mode = (Core.WebRtcMode)Enum.Parse(typeof(Core.WebRtcMode), val, true);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // ===============================================================
+        // 无重启回滚
+        // ===============================================================
+
+        /// <summary>
+        /// 恢复最近一次 Codex 设置前的配置、WebRTC 和物理 IPv6 状态，
+        /// 全程不停止、不重启 v2rayN（通过 velocore API 热重载）。
+        /// </summary>
         public static bool Undo(Action<string> log)
         {
             if (log == null) log = delegate(string s) { };
-            if (V2Config.AppDir == null || string.IsNullOrEmpty(V2Config.GuiConfigPath))
+            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
             {
-                log("找不到 v2rayN 配置目录");
-                return false;
-            }
-            var snap = BeforeSnapshotPath;
-            if (string.IsNullOrEmpty(snap) || !File.Exists(snap))
-            {
-                log("没有 Codex 回滚快照 —— 先成功运行一次「Codex 环境」设置");
-                return false;
-            }
-
-            log("=== 回滚 Codex 环境 ===");
-            if (!StopV2rayN(log))
-            {
-                log("  [!] 停不掉 v2rayN，未执行回滚");
+                log("已有 Codex 环境操作在运行，请稍后再试");
                 return false;
             }
 
             try
             {
+                if (V2Config.AppDir == null || string.IsNullOrEmpty(V2Config.GuiConfigPath))
+                {
+                    log("找不到 v2rayN 配置目录");
+                    return false;
+                }
+                var snap = BeforeSnapshotPath;
+                if (string.IsNullOrEmpty(snap) || !File.Exists(snap))
+                {
+                    log("没有 Codex 回滚快照 —— 先成功运行一次「Codex 环境」设置");
+                    return false;
+                }
+
+                var snapText = Util.ReadFile(snap);
+                if (string.IsNullOrWhiteSpace(snapText) || Util.ParseJson(snapText) == null)
+                {
+                    log("  [!] 回滚快照已损坏或不是有效 JSON，已中止回滚");
+                    return false;
+                }
+
+                log("=== 回滚 Codex 环境（全程不重启 v2rayN）===");
+
                 var currentBak = V2Config.GuiConfigPath + ".codex-undo-current";
-                if (File.Exists(V2Config.GuiConfigPath)) File.Copy(V2Config.GuiConfigPath, currentBak, true);
-                File.Copy(snap, V2Config.GuiConfigPath, true);
-                log("  ✓ 已恢复 guiNConfig.json");
-            }
-            catch (Exception ex)
-            {
-                log("  [!] 恢复 guiNConfig 失败: " + ex.Message);
-                StartV2rayN(log);
-                return false;
-            }
-
-            bool v6Ok = true;
-            var states = ReadIpv6Snapshot();
-            if (states.Count > 0)
-            {
-                if (Core.IsElevated())
-                {
-                    var result = Ipv6.RestorePhysicalBindings(states, log);
-                    for (int i = 0; i < result.Count; i++)
-                        if (result[i].StartsWith("X", StringComparison.Ordinal)) v6Ok = false;
-                }
-                else
-                {
-                    var current = Ipv6.CapturePhysicalBindings();
-                    bool same = current.Count == states.Count;
-                    foreach (var pair in states)
-                    {
-                        bool value;
-                        if (!current.TryGetValue(pair.Key, out value) || value != pair.Value)
-                        {
-                            same = false;
-                            break;
-                        }
-                    }
-                    if (same) log("  - 物理 IPv6 状态未变化，无需管理员恢复");
-                    else
-                    {
-                        log("  [!] 当前不是管理员，无法恢复物理网卡 IPv6 绑定");
-                        v6Ok = false;
-                    }
-                }
-            }
-
-            log("  启动 v2rayN …");
-            var started = StartV2rayN(log);
-            var coreOk = started && WaitCore(30);
-            if (coreOk) log("  ✓ 内核已回来");
-            else log("  [!] 内核未在 30 秒内回来");
-
-            if (started && coreOk && v6Ok)
-            {
                 try
                 {
-                    if (File.Exists(snap)) File.Delete(snap);
-                    if (!string.IsNullOrEmpty(BeforeIpv6SnapshotPath) && File.Exists(BeforeIpv6SnapshotPath))
-                        File.Delete(BeforeIpv6SnapshotPath);
-                    log("✓ Codex 环境已回滚");
+                    if (File.Exists(V2Config.GuiConfigPath))
+                    {
+                        var curText = Util.ReadFile(V2Config.GuiConfigPath);
+                        if (curText != null) Util.WriteFileAtomic(currentBak, curText);
+                    }
+                    if (!Util.WriteFileAtomic(V2Config.GuiConfigPath, snapText))
+                        throw new IOException("原子写入 guiNConfig.json 失败");
+                    log("  ✓ 已原子恢复 guiNConfig.json");
                 }
                 catch (Exception ex)
                 {
-                    log("[!] 已回滚但删除快照失败: " + ex.Message);
+                    log("  [!] 恢复 guiNConfig 失败: " + ex.Message);
+                    return false;
                 }
-                return true;
-            }
 
-            log("[!] 回滚未完全验证，快照保留，可再次重试");
-            return false;
+                // 恢复运行配置文件（binConfigs）
+                bool binRestored = false;
+                if (!string.IsNullOrEmpty(BeforeNodesSnapshotPath) && File.Exists(BeforeNodesSnapshotPath)
+                    && !string.IsNullOrEmpty(V2Config.NodesConfPath))
+                {
+                    var nodesSnap = Util.ReadFile(BeforeNodesSnapshotPath);
+                    if (nodesSnap != null && Util.WriteFileAtomic(V2Config.NodesConfPath, nodesSnap))
+                        log("  ✓ 已恢复 velo-nodes.conf");
+                }
+                if (!string.IsNullOrEmpty(BeforeBinSnapshotPath) && File.Exists(BeforeBinSnapshotPath)
+                    && !string.IsNullOrEmpty(V2Config.BinConfigPath))
+                {
+                    var binSnap = Util.ReadFile(BeforeBinSnapshotPath);
+                    if (binSnap != null && Util.WriteFileAtomic(V2Config.BinConfigPath, binSnap))
+                    {
+                        binRestored = true;
+                        log("  ✓ 已恢复 binConfigs\\config.json");
+                    }
+                }
+
+                // 热重载 velocore（不停止也不重启 v2rayN）
+                TryHotReloadCore(binRestored, false, log);
+
+                // 恢复 WebRTC 策略
+                bool webrtcOk = true;
+                Core.WebRtcMode prevWebRtc;
+                if (TryReadMetaWebRtc(out prevWebRtc))
+                {
+                    var curWebRtc = Core.ReadWebRtcPolicy();
+                    if (curWebRtc == prevWebRtc)
+                    {
+                        log("  - WebRTC 策略未变化，无需恢复");
+                    }
+                    else if (Core.IsElevated())
+                    {
+                        Core.WebRtcSetting = prevWebRtc;
+                        Core.SaveSettings();
+                        webrtcOk = Core.ApplyWebRtcPolicy(prevWebRtc, delegate(string m) { log("  " + m); });
+                    }
+                    else
+                    {
+                        log("  [!] 当前不是管理员，无法恢复浏览器 WebRTC 策略（原值：" + prevWebRtc + "）");
+                        webrtcOk = false;
+                    }
+                }
+
+                // 恢复物理网卡 IPv6
+                bool v6Ok = true;
+                var states = ReadIpv6Snapshot();
+                if (states.Count > 0)
+                {
+                    if (Core.IsElevated())
+                    {
+                        var result = Ipv6.RestorePhysicalBindings(states, log);
+                        for (int i = 0; i < result.Count; i++)
+                            if (result[i].StartsWith("X", StringComparison.Ordinal)) v6Ok = false;
+                    }
+                    else
+                    {
+                        var current = Ipv6.CapturePhysicalBindings();
+                        bool same = current.Count > 0;
+                        if (same)
+                        {
+                            foreach (var pair in states)
+                            {
+                                bool value;
+                                if (!current.TryGetValue(pair.Key, out value) || value != pair.Value)
+                                {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (same) log("  - 物理 IPv6 状态未变化，无需管理员恢复");
+                        else
+                        {
+                            log("  [!] 当前不是管理员，无法恢复物理网卡 IPv6 绑定");
+                            v6Ok = false;
+                        }
+                    }
+                }
+
+                FlushSystemDns();
+
+                if (v6Ok && webrtcOk)
+                {
+                    CleanupFreshSnapshot();
+                    SafeDelete(currentBak);
+                    log("✓ Codex 环境已无重启回滚完成");
+                    return true;
+                }
+
+                log("[!] 部分系统项需管理员权限恢复，快照已保留，提权后可再次点「回滚 Codex」");
+                return false;
+            }
+            finally
+            {
+                InvalidateCache();
+                Interlocked.Exchange(ref _busy, 0);
+            }
         }
 
+        // ===============================================================
+        // 无重启一键设置
+        // ===============================================================
+
         /// <summary>
-        /// 一键把 Codex 环境写进 guiNConfig.json，然后重启 v2rayN 让它生效。
-        ///
-        /// 返回 true = 写进去了、内核也起来了、config.json 校验通过。
-        /// 不抛异常 —— 失败只 log。
+        /// 一键应用 Codex 使用环境 —— 全程不停止、不重启 v2rayN：
+        ///   1) 建回滚快照（配置 + 节点 + 物理 IPv6 + WebRTC）
+        ///   2) 写 guiNConfig.json（持久化）
+        ///   3) 补丁 velo-nodes.conf（全节点 fingerprint="chrome"）
+        ///   4) 补丁 binConfigs\config.json（[General]/[Rule]/[DNS]/[Tun]）
+        ///   5) 热重载运行中的 velocore（PUT /configs?force=true + 按需 PATCH /configs）
+        ///   6) 刷新系统 DNS + 应用 WebRTC 防 UDP 泄露 + 关物理网卡 IPv6
+        ///   7) 校验落盘与在线规则
         /// </summary>
         public static bool Apply(Action<string> log)
         {
             if (log == null) log = delegate(string s) { };
-
-            if (V2Config.AppDir == null || string.IsNullOrEmpty(V2Config.GuiConfigPath))
+            if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
             {
-                log("找不到 v2rayN 配置目录 —— 确认 v2rayN 已安装 / 正在运行");
-                return false;
-            }
-            var v2exe = Path.Combine(V2Config.AppDir, "v2rayN.exe");
-            if (!File.Exists(v2exe))
-            {
-                log("找不到 v2rayN.exe: " + v2exe);
+                log("已有 Codex 环境操作在运行，请稍后再试");
                 return false;
             }
 
-            log("=== 一键设置 Codex 使用环境 ===");
-            log("");
-
-            // 记一下原来的状态，方便用户知道改了什么
-            var before = Inspect();
-
-            // 先建立一次性快照，之后可以安全回滚到设置前的完整状态。
-            if (!EnsureUndoSnapshot(log))
-            {
-                log("[!] 没有可回滚快照，已取消设置");
-                return false;
-            }
-
-            // ---- 1. 停 v2rayN ----
-            // 必须先停：v2rayN 在跑的时候会把内存里的设置写回 guiNConfig，
-            // 把我们刚写的字段覆盖掉；而且只有完整重启它才会重新生成 config.json。
-            log("1) 停止 v2rayN …");
-            if (!StopV2rayN(log))
-            {
-                log("  [!] 停不掉 v2rayN（UAC 被拒 / 权限不足）—— 请右键「以管理员身份运行」再试");
-                return false;
-            }
-            log("  已停止");
-
-            // ---- 2. 写 guiNConfig.json ----
-            log("2) 写入 Codex 环境配置（guiNConfig.json）…");
-            string werr;
-            bool wok = V2Config.WriteGui(delegate(Dictionary<string, object> raw)
-            {
-                // (3) 强制 TCP / 远离 UDP → 拦 QUIC
-                // (4) TLS 指纹像 Chrome
-                var basic = V2Config.EnsureDict(raw, "CoreBasicItem");
-                basic["DefFingerprint"] = "chrome";
-                basic["VeloBlockQuic"] = RecommendedQuicMode;
-
-                // (7)(8) OpenAI 域名单独分流，放在规则最前面（幂等）
-                var rules = V2Config.GetStr(basic, "VeloRoutingRules", "");
-                if (!HasOpenAiRulesAtTop(rules)) basic["VeloRoutingRules"] = PutOpenAiRulesFirst(rules);
-
-                // (5) DNS 走代理：开分路 DNS（国外域名 → ForeignServers，经代理出口发 DoH）
-                // ⚠ 不改 VeloDNSItem.Servers —— 实测改成 DoH 后 v2rayN 起不来内核
-                var dns = V2Config.EnsureDict(raw, "VeloDNSItem");
-                dns["SplitDnsEnabled"] = true;
-                if (!HasValue(dns, "DomesticServers")) dns["DomesticServers"] = "223.5.5.5, 119.29.29.29";
-                if (!HasValue(dns, "ForeignServers"))
-                    dns["ForeignServers"] = "https://dns.google/dns-query, https://1.1.1.1/dns-query";
-
-                // (6) 禁用 IPv6（TUN 侧）
-                var tun = V2Config.EnsureDict(raw, "TunModeItem");
-                tun["EnableTun"] = true;
-                tun["AutoRoute"] = true;
-                tun["StrictRoute"] = true;
-                tun["EnableIPv6Address"] = false;
-
-                var clash = V2Config.EnsureDict(raw, "ClashUIItem");
-                clash["EnableIPv6"] = false;
-
-                // (9) 连接复用：Mux 并发保持 ≥ 1（默认 8，不动用户的设置）
-                var mux = V2Config.EnsureDict(raw, "Mux4RayItem");
-                if (V2Config.GetInt(mux, "Concurrency", 0) < 1) mux["Concurrency"] = 8;
-            }, out werr);
-
-            if (!wok)
-            {
-                log("  [!] 写 guiNConfig 失败: " + werr);
-                log("  → 重新启动 v2rayN（原配置没动）…");
-                StartV2rayN(log);
-                return false;
-            }
-            log("  ✓ 已写入（备份在 guiNConfig.json.bak-v2rayNSwitch）");
-
-            // ---- 3. 启动 v2rayN ----
-            log("3) 启动 v2rayN …");
-            if (!StartV2rayN(log))
-            {
-                log("  [!] 起不来 v2rayN —— 请手动启动它");
-                return false;
-            }
-
-            // ---- 4. 等内核回来 ----
-            log("4) 等内核重新加载配置 …");
-            bool coreOk = WaitCore(30);
-            if (coreOk) log("  ✓ 内核已回来");
-            else log("  [!] 30 秒内内核没回来 —— 到 v2rayN 里看一眼日志");
-
-            // ---- 5. 校验 v2rayN 生成的 config.json ----
-            log("5) 校验 v2rayN 生成的 config.json：");
-            var c = Verify();
-            log("  " + (c.Quic ? "✓" : "✗") + " block-quic = " + RecommendedQuicMode + "（避免切节点时硬断 UDP）");
-            log("  " + (c.Rule ? "✓" : "✗") + " [Rule] 完整 OpenAI 域名规则（在最前）");
-            log("  " + (c.Dns ? "✓" : "✗") + " [DNS Server] foreign … via=proxy（DNS 走代理）");
-            log("  " + (c.Ipv6 ? "✓" : "✗") + " [Tun] ipv6 = block");
-            log("  " + (c.Fingerprint ? "✓" : "✗") + " 节点 TLS 指纹 fingerprint=\"chrome\"");
-
-            // ---- 6. 物理网卡 IPv6（要管理员）----
-            log("6) 关物理网卡 IPv6：");
-            bool physicalOk = true;
-            if (!coreOk)
-            {
-                log("  - 跳过（内核尚未确认恢复，避免在代理未就绪时改变物理网卡）");
-            }
-            else if (Core.IsElevated())
-            {
-                try
-                {
-                    var res = Ipv6.Disable(Ipv6.Scope.PhysicalOnly, delegate(string m) { });
-                    int okN = 0;
-                    for (int i = 0; i < res.Count; i++)
-                    {
-                        if (res[i].StartsWith("OK")) okN++;
-                        if (res[i].StartsWith("X")) physicalOk = false;
-                    }
-                    log("  " + (okN > 0 ? "✓ 已关闭 " + okN + " 个物理网卡的 IPv6 绑定" : "（没有需要关的：可能已经关过了）"));
-                }
-                catch (Exception ex)
-                {
-                    log("  [!] 关物理网卡 IPv6 失败: " + ex.Message);
-                    physicalOk = false;
-                }
-            }
-            else
-            {
-                log("  - 跳过（改网卡绑定要管理员权限；TUN 侧已 ipv6 = block）");
-            }
-
-            // ---- 7. 总结 ----
-            bool allOk = coreOk && c.Quic && c.Rule && c.Dns && c.Ipv6 && c.Fingerprint && physicalOk;
-            log("");
-            if (allOk)
-                log("✓ Codex 环境已生效（v2rayN 已重启）");
-            else if (coreOk)
-                log("[!] 部分项没落到 config.json —— 看上面 ✗ 的那几行");
-            else
-                log("[!] 配置写了，但内核没起来 —— 到 v2rayN 里手动「重启服务」");
-
-            log("");
-            log("  本工具改不了的 3 项（要靠你自己）：");
-            log("   · 出口要选住宅/ISP IP —— 用「出口 IP 画像」看它是住宅还是机房");
-            log("   · 单 IP 并发 ≤ 5（同时跑太多 Codex 任务会触发限速）");
-            log("   · 路径要短 —— 用「节点体检」挑延迟低、出口干净的节点");
-            log("");
-            log("  改动前: " + before.Summary());
-
-            return allOk;
-        }
-
-        struct VerifyResult
-        {
-            public bool Quic, Rule, Dns, Ipv6, Fingerprint;
-        }
-
-        static VerifyResult Verify()
-        {
-            var r = new VerifyResult();
             try
             {
-                if (!string.IsNullOrEmpty(V2Config.BinConfigPath) && File.Exists(V2Config.BinConfigPath))
+                if (V2Config.AppDir == null || string.IsNullOrEmpty(V2Config.GuiConfigPath))
                 {
-                    var t = File.ReadAllText(V2Config.BinConfigPath, Encoding.UTF8);
-                    r.Quic = t.IndexOf("block-quic = " + RecommendedQuicMode, StringComparison.OrdinalIgnoreCase) >= 0;
-                    r.Rule = HasOpenAiRulesAtTop(GetIniSection(t, "[Rule]"));
-                    var dnsSection = GetIniSection(t, "[DNS Server]");
-                    r.Dns = dnsSection.IndexOf("foreign", StringComparison.OrdinalIgnoreCase) >= 0
-                            && dnsSection.IndexOf("via=proxy", StringComparison.OrdinalIgnoreCase) >= 0;
-                    r.Ipv6 = t.IndexOf("ipv6 = block", StringComparison.OrdinalIgnoreCase) >= 0;
+                    log("找不到 v2rayN 配置目录 —— 确认 v2rayN 已安装 / 正在运行");
+                    return false;
                 }
+
+                log("=== 一键设置 Codex 使用环境（全程不停止、不重启 v2rayN）===");
+                log("");
+
+                var before = Inspect(true);
+                if (before.ReadFailed)
+                {
+                    log("  [!] 无法读取 guiNConfig.json: " + before.ReadError);
+                    return false;
+                }
+
+                // ---- 1. 建立回滚快照（不断网）----
+                log("1) 保存可回滚快照 …");
+                bool createdFreshSnapshot;
+                if (!EnsureUndoSnapshot(log, out createdFreshSnapshot))
+                {
+                    log("  [!] 没有可回滚快照，已取消设置");
+                    return false;
+                }
+
+                // ---- 2. 写入 guiNConfig.json（持久化）----
+                log("2) 写入 guiNConfig.json（持久化配置）…");
+                bool repairedDnsServers = false;
+                string werr;
+                bool wok = V2Config.WriteGui(delegate(Dictionary<string, object> raw)
+                {
+                    var basic = V2Config.EnsureDict(raw, "CoreBasicItem");
+                    basic["DefFingerprint"] = "chrome";
+                    basic["VeloBlockQuic"] = RecommendedQuicMode;
+
+                    var rules = V2Config.GetStr(basic, "VeloRoutingRules", "");
+                    if (!HasOpenAiRulesAtTop(rules)) basic["VeloRoutingRules"] = PutOpenAiRulesFirst(rules);
+
+                    var dns = V2Config.EnsureDict(raw, "VeloDNSItem");
+                    dns["SplitDnsEnabled"] = true;
+                    if (!V2Config.HasValue(dns, "DomesticServers")) dns["DomesticServers"] = "223.5.5.5, 119.29.29.29";
+                    if (!V2Config.HasValue(dns, "ForeignServers"))
+                        dns["ForeignServers"] = "https://dns.google/dns-query, https://1.1.1.1/dns-query";
+                    if (IsDoHUrlList(V2Config.GetStr(dns, "Servers", "")))
+                    {
+                        dns["Servers"] = Core.V2DnsDomestic;
+                        repairedDnsServers = true;
+                    }
+
+                    var tun = V2Config.EnsureDict(raw, "TunModeItem");
+                    tun["EnableTun"] = true;
+                    tun["AutoRoute"] = true;
+                    tun["StrictRoute"] = true;
+                    tun["EnableIPv6Address"] = false;
+
+                    var clash = V2Config.EnsureDict(raw, "ClashUIItem");
+                    clash["EnableIPv6"] = false;
+
+                    var mux = V2Config.EnsureDict(raw, "Mux4RayItem");
+                    if (V2Config.GetInt(mux, "Concurrency", 0) < 1) mux["Concurrency"] = 8;
+                }, out werr);
+
+                if (!wok)
+                {
+                    log("  [!] 写 guiNConfig 失败: " + werr);
+                    if (createdFreshSnapshot) CleanupFreshSnapshot();
+                    return false;
+                }
+                if (repairedDnsServers)
+                    log("  ✓ 检测到 VeloDNSItem.Servers 含 DoH URL（会阻断内核启动），已自动修回基础 DNS");
+                log("  ✓ guiNConfig.json 已写入");
+
+                // ---- 3. 补丁 velo-nodes.conf（TLS 指纹 chrome）----
+                log("3) 更新节点 TLS 指纹（velo-nodes.conf）…");
                 if (!string.IsNullOrEmpty(V2Config.NodesConfPath) && File.Exists(V2Config.NodesConfPath))
                 {
-                    var n = File.ReadAllText(V2Config.NodesConfPath, Encoding.UTF8);
-                    r.Fingerprint = n.IndexOf("fingerprint=\"chrome\"", StringComparison.OrdinalIgnoreCase) >= 0;
-                }
-            }
-            catch { }
-            return r;
-        }
-
-        // ===============================================================
-        // v2rayN 进程控制（需要动管理员权限）
-        // ===============================================================
-
-        static bool StopV2rayN(Action<string> log)
-        {
-            try
-            {
-                if (Core.IsElevated())
-                {
-                    KillByName("v2rayN");
-                    KillByName("velocore");
+                    var origNodes = Util.ReadFile(V2Config.NodesConfPath);
+                    int patchedNodes, totalNodes;
+                    var newNodes = PatchNodesFingerprint(origNodes, out patchedNodes, out totalNodes);
+                    if (patchedNodes > 0)
+                    {
+                        if (Util.WriteFileAtomic(V2Config.NodesConfPath, newNodes))
+                            log("  ✓ 已补齐 " + patchedNodes + "/" + totalNodes + " 条节点的 fingerprint=\"chrome\"");
+                        else
+                            log("  [!] 写入 velo-nodes.conf 失败");
+                    }
+                    else
+                    {
+                        log("  ✓ 全部 " + totalNodes + " 条节点已是 fingerprint=\"chrome\"");
+                    }
                 }
                 else
                 {
-                    // 非管理员：v2rayN 是管理员进程，必须 runas 才杀得掉
-                    if (!RunElevated("cmd.exe",
-                        "/c taskkill /F /IM v2rayN.exe /IM velocore.exe >nul 2>&1", 25000))
+                    log("  - 未找到 velo-nodes.conf，跳过");
+                }
+
+                // ---- 4. 补丁 binConfigs\config.json（运行配置）----
+                log("4) 更新运行配置（binConfigs\\config.json）…");
+                bool binPatched = false;
+                if (!string.IsNullOrEmpty(V2Config.BinConfigPath) && File.Exists(V2Config.BinConfigPath))
+                {
+                    var origBin = Util.ReadFile(V2Config.BinConfigPath);
+                    var newBin = PatchBinConfig(origBin);
+                    if (string.Equals(origBin, newBin, StringComparison.Ordinal))
                     {
-                        log("  [!] runas taskkill 失败（UAC 被拒？）");
-                        return false;
+                        binPatched = true;
+                        log("  ✓ binConfigs\\config.json 已符合全部 Codex 项");
+                    }
+                    else if (Util.WriteFileAtomic(V2Config.BinConfigPath, newBin))
+                    {
+                        binPatched = true;
+                        log("  ✓ binConfigs\\config.json 已原子更新");
+                    }
+                    else
+                    {
+                        log("  [!] 写入 binConfigs\\config.json 失败");
                     }
                 }
-
-                for (int i = 0; i < 40; i++)
+                else
                 {
-                    Thread.Sleep(250);
-                    if (Process.GetProcessesByName("v2rayN").Length == 0
-                        && Process.GetProcessesByName("velocore").Length == 0) break;
+                    log("  - 未找到 binConfigs\\config.json，跳过运行补丁");
                 }
-                var v2left = Process.GetProcessesByName("v2rayN").Length;
-                var coreleft = Process.GetProcessesByName("velocore").Length;
-                if (v2left > 0 || coreleft > 0)
-                    log("  [!] 仍有进程未退出（v2rayN=" + v2left + ", velocore=" + coreleft + ")");
-                return v2left == 0 && coreleft == 0;
+
+                // ---- 5. 原地热重载 velocore（不停止也不重启 v2rayN）----
+                log("5) 热重载 velocore 内核（不重启 v2rayN）…");
+                var reload = TryHotReloadCore(binPatched, true, log);
+
+                // ---- 6. 系统侧防护（DNS 缓存 / WebRTC 防 UDP / 物理网卡 IPv6）----
+                log("6) 应用系统与浏览器防泄露（WebRTC / 物理 IPv6 / DNS 缓存）：");
+                FlushSystemDns();
+
+                // (3) WebRTC 防 UDP 泄露
+                var curWebRtc = Core.ReadWebRtcPolicy();
+                if (curWebRtc == Core.WebRtcMode.DisableNonProxiedUdp)
+                {
+                    log("  ✓ 浏览器 WebRTC 已为 disable_non_proxied_udp");
+                }
+                else if (Core.IsElevated())
+                {
+                    Core.WebRtcSetting = Core.WebRtcMode.DisableNonProxiedUdp;
+                    Core.SaveSettings();
+                    Core.ApplyWebRtcPolicy(Core.WebRtcMode.DisableNonProxiedUdp, delegate(string m) { log("  " + m); });
+                }
+                else
+                {
+                    log("  - WebRTC 策略当前为 " + curWebRtc + "（改浏览器注册表需管理员权限；其余项已热生效）");
+                }
+
+                // (6) 物理网卡 IPv6
+                bool physicalOk = true;
+                if (Core.IsElevated())
+                {
+                    try
+                    {
+                        var res = Ipv6.Disable(Ipv6.Scope.PhysicalOnly, delegate(string m) { });
+                        int okN = 0;
+                        for (int i = 0; i < res.Count; i++)
+                        {
+                            if (res[i].StartsWith("OK")) okN++;
+                            if (res[i].StartsWith("X")) physicalOk = false;
+                        }
+                        log("  " + (okN > 0 ? "✓ 已关闭 " + okN + " 个物理网卡的 IPv6 绑定" : "✓ 物理网卡 IPv6 已关闭（无需修改）"));
+                    }
+                    catch (Exception ex)
+                    {
+                        log("  [!] 关物理网卡 IPv6 失败: " + ex.Message);
+                        physicalOk = false;
+                    }
+                }
+                else
+                {
+                    log("  - 跳过物理网卡 IPv6（需管理员权限；TUN 侧已设为 ipv6 = block）");
+                }
+
+                // ---- 7. 校验落盘与在线规则 ----
+                log("7) 校验配置与在线状态：");
+                var c = InspectRuntime(true);
+                log("  " + (c.Quic ? "✓" : "✗") + " [General] block-quic = " + RecommendedQuicMode
+                    + (string.IsNullOrEmpty(c.QuicMode) || c.Quic ? "" : "（当前为 " + c.QuicMode + "）"));
+                log("  " + (c.Rule ? "✓" : "✗") + " [Rule] 完整 21 条 OpenAI 域名规则（置顶）");
+                log("  " + (c.Dns ? "✓" : "✗") + " [DNS Server] foreign … via=proxy + [DNS Rule] FINAL,foreign");
+                log("  " + (c.TunOn ? "✓" : "✗") + " [Tun] enable = true");
+                log("  " + (c.Ipv6 ? "✓" : "✗") + " [Tun] ipv6 = block（且 [General] enable-ipv6 = false）");
+                log("  " + (c.Fingerprint ? "✓" : "✗") + " 节点 TLS 指纹 fingerprint=\"chrome\""
+                    + (c.TotalNodes > 0 ? "（" + c.ChromeNodes + "/" + c.TotalNodes + "）" : "（未找到节点）"));
+
+                bool liveRulesOk = false;
+                if (VeloApi.Alive())
+                {
+                    liveRulesOk = LiveRulesHaveOpenAiAtTop(VeloApi.GetRules());
+                    log("  " + (liveRulesOk ? "✓" : "!") + " 运行中内核路由表前 21 条为 OpenAI 专用分流");
+                }
+
+                bool allOk = Inspect(true).AllOk && (!c.BinExists || c.AllOk) && physicalOk;
+                log("");
+                if (allOk)
+                {
+                    if (reload != null && reload.Ok && reload.NeedRestart.Count > 0)
+                        log("✓ Codex 环境已写入并完成无重启热重载（" + string.Join(", ", reload.NeedRestart.ToArray())
+                            + " 属内核启动项，已落盘，将在下次自然重启 v2rayN 时接管，本次连接零中断）");
+                    else
+                        log("✓ Codex 环境已无重启生效（v2rayN 全程未停止/未重启，当前连接零中断）");
+                }
+                else
+                {
+                    log("[!] 部分项未完全达标 —— 请看上方 ✗ 行，或点「Codex 11 项检测」做全项体检");
+                }
+
+                log("");
+                log("  提示：点「Codex 11 项检测」或跑 --codex-check，可实时核验：");
+                log("   · 第 1/2 项：出口是否住宅/ISP IP + 24h 稳定性策略");
+                log("   · 第 3/5/6/7 项：TCP 协议 / DNS 泄露 / IPv6 / api.openai.com 三端点连通");
+                log("   · 第 10/11 项：当前 OpenAI 活跃并发（≤30）+ 路径评级与最优节点推荐");
+                log("");
+                log("  改动前: " + before.Summary());
+
+                return allOk;
             }
-            catch (Exception ex)
+            finally
             {
-                log("  [!] 停 v2rayN 出错: " + ex.Message);
-                return false;
+                InvalidateCache();
+                Interlocked.Exchange(ref _busy, 0);
             }
         }
 
-        static bool StartV2rayN(Action<string> log)
+        static VeloApi.ReloadResult TryHotReloadCore(bool hasBinFile, bool enforceCodexRuntime, Action<string> log)
         {
             try
             {
-                var exe = Path.Combine(V2Config.AppDir, "v2rayN.exe");
-                var psi = new ProcessStartInfo
+                if (string.IsNullOrEmpty(VeloApi.Base) && !string.IsNullOrEmpty(V2Config.BinConfigPath))
+                    VeloApi.Discover(V2Config.BinConfigPath);
+            }
+            catch { }
+
+            if (!VeloApi.Alive())
+            {
+                log("  - 内核控制接口未响应（v2rayN 可能未运行）；配置已落盘，启动后自动生效");
+                return null;
+            }
+
+            VeloApi.ReloadResult res = null;
+            if (hasBinFile && !string.IsNullOrEmpty(V2Config.BinConfigPath))
+            {
+                res = VeloApi.ReloadConfig(V2Config.BinConfigPath);
+                if (res.Ok)
                 {
-                    FileName = exe,
-                    WorkingDirectory = V2Config.AppDir,
-                    UseShellExecute = true,
-                };
-                // v2rayN 要管理员权限（建 wintun 要 admin）—— 自己不是管理员就 runas
-                if (!Core.IsElevated()) psi.Verb = "runas";
-                Process.Start(psi);
-                return true;
+                    if (res.Unchanged)
+                        log("  ✓ 内核运行配置已一致（无需改动）");
+                    else
+                    {
+                        var appliedText = res.Applied.Count > 0 ? string.Join(", ", res.Applied.ToArray()) : "规则/代理已同步";
+                        log("  ✓ 热重载成功（原地生效：" + appliedText
+                            + (res.ProxiesChanged > 0 ? "，更新节点 " + res.ProxiesChanged + " 个" : "") + "）");
+                    }
+                    if (res.NeedRestart.Count > 0)
+                        log("  ℹ 内核启动期字段（" + string.Join(", ", res.NeedRestart.ToArray())
+                            + "）已写入磁盘，未重启 v2rayN，将在下次自然重启时接管");
+                }
+                else
+                {
+                    log("  [!] 热重载接口返回异常：" + res.Error + "（配置已安全落盘）");
+                }
             }
-            catch (Exception ex)
+
+            if (enforceCodexRuntime)
             {
-                log("  [!] 启动 v2rayN 失败: " + ex.Message);
-                return false;
+                try
+                {
+                    var cfg = VeloApi.GetConfigs();
+                    if (cfg != null)
+                    {
+                        if (!cfg.TunEnabled)
+                        {
+                            int code = VeloApi.PatchConfigs("{\"tun\":{\"enable\":true}}");
+                            log(code >= 200 && code < 300
+                                ? "  ✓ 已热开启运行时 TUN"
+                                : "  [!] 热开启 TUN 失败 (HTTP " + code + ")");
+                        }
+                        if (string.Equals(cfg.Mode, "direct", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string merr;
+                            bool mok = VeloApi.SetMode("rule", out merr);
+                            log(mok
+                                ? "  ✓ 已将运行模式从 direct 热切换为 rule（使 OpenAI 分流规则生效）"
+                                : "  [!] 切换运行模式失败: " + merr);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return res;
+        }
+
+        static void FlushSystemDns()
+        {
+            try { Core.RunHiddenOut("ipconfig.exe", "/flushdns", 8000); } catch { }
+        }
+
+        // ===============================================================
+        // 运行配置校验（binConfigs\config.json + velo-nodes.conf）
+        // ===============================================================
+
+        public class VerifyResult
+        {
+            public bool BinExists;
+            public bool NodesExists;
+            public bool Quic;
+            public string QuicMode = "";
+            public bool Rule;
+            public bool Dns;
+            public bool TunOn;
+            public bool Ipv6;
+            public bool Fingerprint;
+            public int ChromeNodes;
+            public int TotalNodes;
+
+            public bool AllOk
+            {
+                get { return BinExists && Quic && Rule && Dns && TunOn && Ipv6 && Fingerprint; }
+            }
+
+            public string Summary()
+            {
+                if (!BinExists) return "[ ] 缺少 binConfigs\\config.json";
+                var sb = new StringBuilder();
+                sb.Append(Quic ? "[✓] block-quic=" + RecommendedQuicMode
+                    : "[!] block-quic=" + (string.IsNullOrEmpty(QuicMode) ? "缺失" : QuicMode));
+                sb.Append("   ");
+                sb.Append(Rule ? "[✓] [Rule] OpenAI" : "[ ] [Rule] OpenAI");
+                sb.Append("   ");
+                sb.Append(Dns ? "[✓] foreign via=proxy" : "[ ] DNS分路");
+                sb.Append("   ");
+                sb.Append(TunOn ? "[✓] TUN开" : "[ ] TUN关");
+                sb.Append("   ");
+                sb.Append(Ipv6 ? "[✓] IPv6禁" : "[ ] IPv6开");
+                sb.Append("   ");
+                if (TotalNodes > 0)
+                    sb.Append((Fingerprint ? "[✓] 指纹 " : "[!] 指纹 ") + ChromeNodes + "/" + TotalNodes);
+                else
+                    sb.Append("[ ] 节点指纹(无节点)");
+                return sb.ToString();
             }
         }
 
-        static bool WaitCore(int seconds)
+        /// <summary>校验 v2rayN 实际生成的 binConfigs\config.json 和 velo-nodes.conf（带 mtime+长度缓存）。</summary>
+        public static VerifyResult InspectRuntime()
         {
-            for (int i = 0; i < seconds * 2; i++)
-            {
-                Thread.Sleep(500);
-                try { VeloApi.Discover(V2Config.BinConfigPath); } catch { }
-                if (VeloApi.Alive()) return true;
-            }
-            return false;
+            return InspectRuntime(false);
         }
 
-        static void KillByName(string name)
+        public static VerifyResult InspectRuntime(bool forceRefresh)
         {
+            var binPath = V2Config.BinConfigPath;
+            var nodesPath = V2Config.NodesConfPath;
+            long bTicks, bLen, nTicks, nLen;
+            bool bExists = TryStat(binPath, out bTicks, out bLen);
+            bool nExists = TryStat(nodesPath, out nTicks, out nLen);
+
+            if (!forceRefresh)
+            {
+                lock (_cacheLock)
+                {
+                    if (_rtCacheResult != null
+                        && string.Equals(_rtCacheBinPath, binPath, StringComparison.OrdinalIgnoreCase)
+                        && _rtCacheBinTicks == bTicks && _rtCacheBinLen == bLen
+                        && string.Equals(_rtCacheNodesPath, nodesPath, StringComparison.OrdinalIgnoreCase)
+                        && _rtCacheNodesTicks == nTicks && _rtCacheNodesLen == nLen)
+                        return _rtCacheResult;
+                }
+            }
+
+            var r = new VerifyResult { BinExists = bExists, NodesExists = nExists };
             try
             {
-                foreach (var p in Process.GetProcessesByName(name))
+                if (bExists)
                 {
-                    try { p.Kill(); } catch { }
-                    try { p.Dispose(); } catch { }
+                    var blocks = ParseIniBlocks(File.ReadAllText(binPath, Encoding.UTF8));
+                    var genLines = FindSection(blocks, "[General]") != null ? FindSection(blocks, "[General]").Lines : null;
+                    var tunLines = FindSection(blocks, "[Tun]") != null ? FindSection(blocks, "[Tun]").Lines : null;
+                    var ruleSec = FindSection(blocks, "[Rule]");
+                    var dnsServerLines = FindSection(blocks, "[DNS Server]") != null ? FindSection(blocks, "[DNS Server]").Lines : null;
+                    var dnsRuleLines = FindSection(blocks, "[DNS Rule]") != null ? FindSection(blocks, "[DNS Rule]").Lines : null;
+
+                    r.QuicMode = GetIniValueFromLines(genLines, "block-quic");
+                    r.Quic = string.Equals(r.QuicMode, RecommendedQuicMode, StringComparison.OrdinalIgnoreCase);
+                    r.Rule = ruleSec != null && HasOpenAiRulesAtTop(string.Join("\n", ruleSec.Lines.ToArray()));
+
+                    var foreignVal = GetIniValueFromLines(dnsServerLines, "foreign");
+                    bool foreignViaProxy = !string.IsNullOrEmpty(foreignVal)
+                        && foreignVal.IndexOf("via=proxy", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool finalForeign = HasIniRuleLine(dnsRuleLines, "FINAL,foreign");
+                    r.Dns = foreignViaProxy && finalForeign;
+
+                    r.TunOn = string.Equals(GetIniValueFromLines(tunLines, "enable"), "true", StringComparison.OrdinalIgnoreCase);
+                    var tunV6 = GetIniValueFromLines(tunLines, "ipv6");
+                    var genV6 = GetIniValueFromLines(genLines, "enable-ipv6");
+                    r.Ipv6 = string.Equals(tunV6, "block", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(genV6, "true", StringComparison.OrdinalIgnoreCase);
+                }
+
+                if (nExists)
+                {
+                    foreach (var raw in File.ReadAllLines(nodesPath, Encoding.UTF8))
+                    {
+                        var line = (raw ?? "").Trim();
+                        if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal)
+                            || (line.StartsWith("[", StringComparison.Ordinal) && line.EndsWith("]", StringComparison.Ordinal)))
+                            continue;
+                        if (line.IndexOf('=') <= 0) continue;
+                        r.TotalNodes++;
+                        if (line.IndexOf("fingerprint=\"chrome\"", StringComparison.OrdinalIgnoreCase) >= 0)
+                            r.ChromeNodes++;
+                    }
+                    r.Fingerprint = r.TotalNodes > 0 && r.ChromeNodes == r.TotalNodes;
                 }
             }
             catch { }
-        }
 
-        static bool RunElevated(string file, string args, int timeoutMs)
-        {
-            try
+            lock (_cacheLock)
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = file,
-                    Arguments = args,
-                    UseShellExecute = true,
-                    Verb = "runas",
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                };
-                using (var p = Process.Start(psi))
-                {
-                    if (p == null) return false;
-                    return p.WaitForExit(timeoutMs);
-                }
+                _rtCacheBinPath = binPath;
+                _rtCacheBinTicks = bTicks;
+                _rtCacheBinLen = bLen;
+                _rtCacheNodesPath = nodesPath;
+                _rtCacheNodesTicks = nTicks;
+                _rtCacheNodesLen = nLen;
+                _rtCacheResult = r;
             }
-            catch { return false; }
-        }
-
-        static bool HasValue(Dictionary<string, object> d, string key)
-        {
-            object v;
-            return d != null && d.TryGetValue(key, out v) && v != null
-                   && !string.IsNullOrEmpty(v.ToString());
+            return r;
         }
     }
 }

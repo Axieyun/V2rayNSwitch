@@ -24,6 +24,7 @@ namespace V2rayNSwitch
         Button _btnV6Off, _btnV6On, _btnV6Doc;
         Button _btnCodexDoc;
         Button _btnCodexUndo;
+        Button _btnCodexCheck;
         FlatButton _btnCodexSetup;
         Label _lblV6;
         Badge _badgeTun, _badgeDns;
@@ -229,8 +230,16 @@ namespace V2rayNSwitch
             PlaceStatusField(_cExe, _vExe, pad, y + rowH * 2, colW, false);
             PlaceStatusField(_cDir, _vDir, pad + colW + gap, y + rowH * 2, colW * 2 + gap, false);
 
+            // 「显示 / 隐藏」按钮贴在出口 IP 卡片右上角；
+            // 出口值的宽度要让出按钮位置，否则文字会横穿到按钮下面（叠字）。
             if (_btnHideExit != null)
-                _btnHideExit.Bounds = new Rectangle(pad + 84, y + rowH + Px(20), Px(64), Px(22));
+            {
+                int bw = Px(64);
+                int bx = pad + colW - bw - Px(8);
+                _btnHideExit.Bounds = new Rectangle(bx, y + rowH + Px(21), bw, Px(22));
+                if (_vExit != null)
+                    _vExit.Width = Math.Max(Px(60), bx - _vExit.Left - Px(4));
+            }
         }
 
         void PlaceStatusField(Label caption, Label value, int x, int y, int width, bool badgeRow)
@@ -483,15 +492,22 @@ namespace V2rayNSwitch
                 sec.Width - 92, Metrics.Padding + 7 * Metrics.RowHeight, 78, 22);
             _btnHideExit.Click += (s, e) => ToggleExitVisibility();
             sec.Controls.Add(_btnHideExit);
-        }
 
-        Label Row(Panel parent, string caption, int labelX, int valueX, ref int y, int valueW)
-        {
-            parent.Controls.Add(UI.Caption(caption, labelX, y));
-            var v = UI.Value(valueX, y, valueW);
-            parent.Controls.Add(v);
-            y += Metrics.RowHeight;
-            return v;
+            // 卡片是「背景板」：必须先加（好算 bounds）再 SendToBack。
+            // WinForms 的 z-order 里索引 0 在最前面 —— 卡片先 Add 就排在标签
+            // 前面，把标签/徽章/按钮全盖住了（截图里 8 个空白格子就是这么来的）。
+            // 同时把卡片内的标签背景改成卡片色 Bg2，否则标签会带区块色 Bg1
+            // 的矩形底，把卡片切成一块块补丁。
+            foreach (var stLabel in new Control[]
+            {
+                _cExe, _vExe, _cDir, _vDir, _cTun, _vTun, _cDns, _vDns,
+                _cStack, _vStack, _cTz, _vTz, _cLang, _vLang, _cExit, _vExit,
+            })
+            {
+                stLabel.Tag = "status-card-label";
+                stLabel.BackColor = Skin.Cur.Bg2;
+            }
+            foreach (var card in _statusCards) card.SendToBack();
         }
 
         // =====================================================================
@@ -578,7 +594,7 @@ namespace V2rayNSwitch
             int hintY = y + Metrics.BigButtonHeight + 2;
             _hintProxy = Hint("零国内 DNS + TUN/gvisor + 时区语言对齐", Metrics.Padding, hintY, bigW);
             _hintLocal = Hint("国内 DNS + 北京时区 + 浏览器中文", Metrics.Padding + bigW + Metrics.Gap, hintY, bigW);
-            _hintCodex = Hint("TLS指纹·QUIC auto·分流OpenAI·分路DNS·禁IPv6",
+            _hintCodex = Hint("不重启v2rayN · 热重载11项Codex环境",
                 Metrics.Padding + (bigW + Metrics.Gap) * 2, hintY, bigW);
             sec.Controls.Add(_hintProxy);
             sec.Controls.Add(_hintLocal);
@@ -739,8 +755,14 @@ namespace V2rayNSwitch
             _btnNodeScan.Click += (s, e) => ToggleNodeScan();
             sec.Controls.Add(_btnNodeScan);
 
-            var lblProbe = Hint("机房/住宅 · 真实解析器 · Claude 线路",
-                Metrics.Padding + 484, probeY + 4, 340);
+            _btnCodexCheck = UI.Button("Codex 11项检测", Metrics.Padding + 482, probeY, 112, 24);
+            _btnCodexCheck.BackColor = Color.FromArgb(52, 40, 74);
+            _btnCodexCheck.ForeColor = Color.FromArgb(210, 188, 255);
+            _btnCodexCheck.Click += async (s, e) => await RunCodexCheckAsync();
+            sec.Controls.Add(_btnCodexCheck);
+
+            var lblProbe = Hint("住宅/机房 · DNS · Claude · Codex 11项",
+                Metrics.Padding + 600, probeY + 4, 240);
             sec.Controls.Add(lblProbe);
 
             // ---- IPv6 开关行 ----

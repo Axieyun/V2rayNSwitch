@@ -403,17 +403,25 @@ namespace V2rayNSwitch
         // 文件
         // -----------------------------------------------------------------
 
+        /// <summary>URL 的 Host 是否是本机回环（127.0.0.1 / localhost / ::1）</summary>
+        public static bool IsLoopbackUrl(string url)
+        {
+            try
+            {
+                var u = new Uri(url);
+                var h = u.Host.Trim('[', ']');
+                return string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(h, "::1", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         /// <summary>读文本，失败返回 null</summary>
         public static string ReadFile(string path)
         {
             try { return File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : null; }
             catch { return null; }
-        }
-
-        /// <summary>写文本（UTF-8 无 BOM），失败返回 false</summary>
-        public static bool WriteFile(string path, string content)
-        {
-            return WriteFileAtomic(path, content);
         }
 
         /// <summary>
@@ -454,17 +462,6 @@ namespace V2rayNSwitch
                     try { File.Delete(tmp); } catch { }
                 }
             }
-        }
-
-        /// <summary>复制文件做备份（.bak-时间戳），失败静默</summary>
-        public static void Backup(string path)
-        {
-            try
-            {
-                if (!File.Exists(path)) return;
-                File.Copy(path, path + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"), true);
-            }
-            catch { }
         }
 
         // -----------------------------------------------------------------

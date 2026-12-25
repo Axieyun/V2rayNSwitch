@@ -56,8 +56,8 @@ namespace V2rayNSwitch
   切换节点时的 DNS 或 HTTP/3 路径一起失效。
 
   → 一键设置：VeloBlockQuic = auto → config.json 的 block-quic = auto
-    由内核按节点能力判断，降低切节点后整网卡住的风险。
-    （要完整重启 v2rayN 才落到 config.json）
+    + 管理员权限时同步写入浏览器 WebRTC 防 UDP 泄露策略（disable_non_proxied_udp）
+  → 11 项检测：自动检查当前节点协议（h2/TCP vs h3/QUIC/UDP）与 WebRTC 状态。
 
 
 ──────────────────────────────────────────────────────────────
@@ -111,7 +111,9 @@ namespace V2rayNSwitch
       · 验证：client-api.arkoselabs.com / openai-api.arkoselabs.com
       · 语音：chatgpt.livekit.cloud / host.livekit.cloud / turn.livekit.cloud
       · CDN ：openai.com.cdn.cloudflare.net / openaicom.imgix.net /
-              openaiapi-site.azureedge.net / openaiapi-site… / webpubsub.azure.com
+              openaiapi-site.azureedge.net / production-openaicom-storage.azureedge.net /
+              openaicomproductionae4b.blob.core.windows.net /
+              openaicom-api-bdcpf8c6d2e9atf6.z01.azurefd.net / webpubsub.azure.com
       · 遥测：o33249.ingest.sentry.io / browser-intake-datadoghq.com
     规则在最前 → 后面的 ChinaMax / GEOIP,CN 抢不走。
 
@@ -125,43 +127,50 @@ namespace V2rayNSwitch
 
 
 ──────────────────────────────────────────────────────────────
-  10. 控制并发请求        （只提示，工具改不了）
+  10. 控制并发请求        （支持实时监控活跃连接）
 ──────────────────────────────────────────────────────────────
 
-  单 IP 并发 ≤ 5 个；要更多就换多个出口 IP 分散。
+  单 IP 并发 ≤ 30 个；要更多就换多个出口 IP 分散。
   同时跑太多 Codex 任务 → 限速。
 
+  → 11 项检测：实时读取内核 /connections，统计当前 OpenAI/Codex
+    活跃连接数，超过 30 条即给出限速预警。
+
 
 ──────────────────────────────────────────────────────────────
-  11. 网络路径要短且干净  （靠挑节点）
+  11. 网络路径要短且干净  （自动评级 + 延迟实测 + 推荐节点）
 ──────────────────────────────────────────────────────────────
 
   亚洲 → 亚洲 延迟最低；亚洲 → 北美西海岸 可接受；
   亚洲 → 欧洲 → 北美 绕路严重。
 
-  → 本工具：用「节点体检」挑延迟低、出口干净的节点。
+  → 11 项检测：按出口国家自动评级（亚洲最优 / 北美次优 / 绕欧警告），
+    实测 api.openai.com TLS 延迟，并结合本地「节点体检」推荐更优 TCP 节点。
 
 
 ──────────────────────────────────────────────────────────────
-  怎么用
+  怎么用（全程不停止、不重启 v2rayN）
 ──────────────────────────────────────────────────────────────
 
-  图形界面：点「一键设置 Codex 环境」——
-    会停掉 v2rayN → 写 guiNConfig → 重启 v2rayN →
-    等内核回来 → 校验 config.json 每一项 → （管理员）关物理网卡 IPv6
-    注意：重启 v2rayN 会断当前连接几秒。设置前会保存一次回滚快照。
+  图形界面：
+    · 点「Codex 环境」：保存完整回滚快照 → 写入 guiNConfig + config.json +
+      velo-nodes.conf → 调 velocore 热重载 API 原地生效 → （管理员）应用
+      WebRTC 防泄露 + 关物理网卡 IPv6。全程不停止、不重启 v2rayN，零断连。
+    · 点「Codex 11项检测」：只读实测全部 11 项（IP质量/24h稳定性/TCP协议/
+      WebRTC/TLS指纹/DNS泄露/IPv6/api.openai.com三端点连通/规则置顶/复用/
+      活跃并发≤30/路径评级）。
+    · 点「回滚 Codex」：无重启恢复配置、WebRTC 和物理 IPv6 快照。
 
   命令行：
-    V2rayNSwitch.exe --codex-status    看当前是不是 Codex 环境
-    V2rayNSwitch.exe --codex-setup     一键设置（同上，需要时可提权）
-    V2rayNSwitch.exe --codex-undo      恢复最近一次设置前的配置
+    V2rayNSwitch.exe --codex-status    看配置、运行文件与 WebRTC 状态
+    V2rayNSwitch.exe --codex-check     跑完整 11 项实测体检（写 codex-check.txt）
+    V2rayNSwitch.exe --codex-setup     无重启一键热应用 Codex 环境
+    V2rayNSwitch.exe --codex-undo      无重启回滚最近一次 Codex 设置
 
   用法说明：
-    · 本工具不修改节点订阅、不改你在 v2rayN 里的节点选择。
-    · 改完若某项 ✗ —— 多半是 v2rayN 没起来或内核没加载，
-      到 v2rayN 里点一下「重启服务」再看。
-    · 「回滚 Codex」会恢复 guiNConfig.json.codex-before，
-      并尝试恢复设置前的物理网卡 IPv6 状态。
+    · 本工具不修改节点订阅、不改你在 v2rayN 里的节点选择，不重启 v2rayN。
+    · 路由表（21 条 OpenAI 规则）和节点 TLS 指纹通过内核 API 立即热生效；
+      若存在内核启动期字段（如 block-quic）变更，已安全落盘，将在下次自然重启时接管。
 
 ══════════════════════════════════════════════════════════════
 ";

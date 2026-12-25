@@ -43,10 +43,6 @@ namespace V2rayNSwitch
     /// </summary>
     internal static class VeloCore
     {
-        /// <summary>管道名前缀 —— v2rayN 的 ctl 管道叫 v2rayn-velo-&lt;hash&gt;</summary>
-        const string PipePrefix = "v2rayn-velo-";
-
-        const int PipeReuseTimeoutMs = 15000;   // 等新内核起来的轮询上限
         static readonly object _lock = new object();
         static DateTime _lastAttempt = DateTime.MinValue;
 
@@ -89,44 +85,6 @@ namespace V2rayNSwitch
                 return any;
             }
             catch { return false; }
-        }
-
-        /// <summary>
-        /// 枚举 \\.\pipe\ 找 v2rayN 的 ctl 管道名（v2rayn-velo-&lt;hash&gt;）。
-        /// 找不到返回 null。
-        /// </summary>
-        public static string FindCtlPipe()
-        {
-            try
-            {
-                var names = Directory.GetFiles(@"\\.\pipe\");
-                string best = null;
-                foreach (var full in names)
-                {
-                    var n = full;
-                    int k = n.LastIndexOf('\\');
-                    if (k >= 0) n = n.Substring(k + 1);
-                    if (n.StartsWith(PipePrefix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        // 有多个时取第一个（正常只有一个）
-                        if (best == null || n.Length > best.Length) best = n;
-                    }
-                }
-                return best;
-            }
-            catch { return null; }
-        }
-
-        /// <summary>把 ctl 管道名记进设置（跨会话用，避免每次枚举）</summary>
-        public static string RememberPipe(string pipe)
-        {
-            if (string.IsNullOrEmpty(pipe)) return pipe;
-            if (Core.VeloCtlPipe != pipe)
-            {
-                Core.VeloCtlPipe = pipe;
-                try { Core.SaveSettings(); } catch { }
-            }
-            return pipe;
         }
 
         /// <summary>

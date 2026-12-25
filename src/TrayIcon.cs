@@ -191,36 +191,6 @@ namespace V2rayNSwitch
             catch { }
         }
 
-        /// <summary>更新托盘提示与菜单状态</summary>
-        public void UpdateStatus(string statusText, bool? tunOn)
-        {
-            try
-            {
-                if (_icon != null)
-                {
-                    var text = "V2rayN 网络控制台";
-                    if (!string.IsNullOrEmpty(statusText))
-                        text = text + "\n" + statusText;
-                    // NotifyIcon.Text 上限 127 字符
-                    if (text.Length > 120) text = text.Substring(0, 120);
-                    _icon.Text = text;
-                }
-
-                if (_miTun != null)
-                {
-                    if (tunOn.HasValue)
-                        _miTun.Text = "TUN：" + (tunOn.Value ? "已开启" : "已关闭");
-                    else
-                        _miTun.Text = "状态：检测中…";
-                }
-
-                if (_miTheme != null)
-                    _miTheme.Text = Skin.Cur.Name == "dark"
-                        ? "切换到亮色主题" : "切换到暗色主题";
-            }
-            catch { }
-        }
-
         public void UpdateTheme()
         {
             try

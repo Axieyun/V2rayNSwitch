@@ -306,23 +306,4 @@ namespace V2rayNSwitch
             return Color.FromArgb(c.A, (int)(c.R * f), (int)(c.G * f), (int)(c.B * f));
         }
     }
-
-    /// <summary>
-    /// 细线分隔符
-    /// </summary>
-    internal class Divider : Control
-    {
-        public Divider()
-        {
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.UserPaint, true);
-            Height = 1;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            using (var pen = new Pen(Skin.Cur.Bg4))
-                e.Graphics.DrawLine(pen, 0, 0, Width, 0);
-        }
-    }
 }

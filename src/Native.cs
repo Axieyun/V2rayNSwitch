@@ -83,25 +83,6 @@ namespace V2rayNSwitch
             catch { }
         }
 
-        // ---- 窗口拖动（无边框时需要） ----
-        [DllImport("user32.dll")]
-        static extern bool ReleaseCapture();
-
-        [DllImport("user32.dll")]
-        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
-        const int WM_NCLBUTTONDOWN = 0xA1;
-        const int HTCAPTION = 0x2;
-
-        public static void DragWindow(IntPtr hwnd)
-        {
-            try
-            {
-                ReleaseCapture();
-                SendMessage(hwnd, WM_NCLBUTTONDOWN, (IntPtr)HTCAPTION, IntPtr.Zero);
-            }
-            catch { }
-        }
     }
 
     /// <summary>
@@ -113,20 +94,6 @@ namespace V2rayNSwitch
         {
             var f = 1 - t;
             return 1 - f * f * f;
-        }
-
-        public static double InOutCubic(double t)
-        {
-            return t < 0.5
-                ? 4 * t * t * t
-                : 1 - Math.Pow(-2 * t + 2, 3) / 2;
-        }
-
-        public static double OutBack(double t)
-        {
-            const double c1 = 1.70158;
-            const double c3 = c1 + 1;
-            return 1 + c3 * Math.Pow(t - 1, 3) + c1 * Math.Pow(t - 1, 2);
         }
     }
 
@@ -167,21 +134,6 @@ namespace V2rayNSwitch
                 }
             };
             _timer.Start();
-        }
-
-        /// <summary>淡入控件（改 Opacity 需要分层窗口，这里用 BackColor 混合模拟）</summary>
-        public static void FadeIn(Control c, int durationMs = 220)
-        {
-            if (c == null || c.IsDisposed) return;
-            var target = c.BackColor;
-            var from = Blend(target, Color.Black, 0.35);
-            c.BackColor = from;
-
-            new Tween(durationMs, p =>
-            {
-                if (c.IsDisposed) return;
-                c.BackColor = Blend(from, target, p);
-            });
         }
 
         public static Color Blend(Color a, Color b, double t)

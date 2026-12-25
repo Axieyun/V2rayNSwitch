@@ -415,48 +415,36 @@ namespace V2rayNSwitch
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string group = null;
-            ClashApi.Endpoint ep = null;
+            string apiBase = null;
             string original = null;
 
             try
             {
                 // ---- 1. 接口 ----
-                //
-                // 【重要】这里**不自动去开接口、也不自动重启 Clash**。
-                //
-                // 试过的两条路都不行（2026-12-10，各翻车一次）：
-                //
-                //   写 shared_preferences.json 的 patchClashConfig
-                //     → Clash Plus 启动时报 "Local data is damaged"，直接起不来
-                //
-                //   只写 config.yaml
-                //     → Clash Plus 启动时会用自己那份状态重新生成 config.yaml，
-                //       external-controller 和 secret 被当场覆盖回 ""
-                //
-                // 所以接口只能由用户在 Clash Plus 自己的设置里打开（它管着那两份文件）。
-                // 程序能做的是：说清楚要去哪开、开完自动接着干。
-                ep = ClashApi.Read();
-                var ver = ep != null ? ClashApi.Version(ep, 4000) : null;
+                apiBase = VeloApi.Base;
+                var verInfo = !string.IsNullOrEmpty(apiBase) ? VeloApi.GetVersion() : null;
+                var ver = verInfo != null ? verInfo.Version : null;
 
                 if (ver == null)
                 {
-                    r.Error = ep == null
+                    r.Error = string.IsNullOrEmpty(apiBase)
                         ? "v2rayN 控制接口没开启"
-                        : "连不上 v2rayN 控制接口 " + ep.Base;
+                        : "连不上 v2rayN 控制接口 " + apiBase;
                     r.NeedEnable = true;
                     return r;
                 }
-                log("v2rayN 控制接口就绪（内核 " + ver + "，端点 " + ep.Base + "）");
+                log("v2rayN 控制接口就绪（内核 " + ver + "，端点 " + apiBase + "）");
 
                 // ---- 2. 找要操作的组 ----
-                var proxies = ClashApi.Proxies(ep, 6000);
+                var proxies = VeloApi.GetProxiesWithGroups();
                 if (proxies == null || proxies.Count == 0)
                 {
                     r.Error = "读不到代理列表（GET /proxies 返回空）";
                     return r;
                 }
 
-                var mode = ClashApi.Mode(ep) ?? "";
+                var rc = VeloApi.GetConfigs();
+                var mode = rc != null ? (rc.Mode ?? "") : "";
                 r.Mode = mode;
                 group = PickGroup(proxies, mode, log);
                 if (group == null)
@@ -468,7 +456,7 @@ namespace V2rayNSwitch
                 }
                 r.Group = group;
 
-                ClashApi.ProxyInfo g;
+                VeloApi.ProxyNode g;
                 proxies.TryGetValue(group, out g);
                 original = g != null ? g.Now : "";
                 r.OriginalNode = original;
@@ -480,7 +468,7 @@ namespace V2rayNSwitch
                 {
                     foreach (var name in g.All)
                     {
-                        ClashApi.ProxyInfo sub;
+                        VeloApi.ProxyNode sub;
                         if (!proxies.TryGetValue(name, out sub)) continue;
                         if (sub == null) continue;
                         if (sub.IsGroup) continue;              // 自动选择 / 故障转移 这类跳过
@@ -496,7 +484,7 @@ namespace V2rayNSwitch
 
                 // ---- 4. 一次测完延迟（内核并发测）----
                 log("正在测速（内核并发测 " + candidates.Count + " 条线路）…");
-                var delay = ClashApi.GroupDelay(ep, group, 2500);
+                var delay = VeloApi.GroupDelayAuto(group, 2500);
 
                 // 延迟排序：能测通的按快慢，测不通的排最后（但仍保留，可能是测速 URL 被墙）
                 candidates.Sort((a, b) =>
@@ -569,7 +557,7 @@ namespace V2rayNSwitch
                         }
 
                         idx++;
-                        var row = TestOneFast(ep, group, node, delay, log, idx, candidates.Count);
+                        var row = TestOneFast(group, node, delay, log, idx, candidates.Count);
                         r.Rows.Add(row);
                         if (row.Ok)
                             riskQueue.Add(new RiskItem { Row = row, Idx = idx, Total = candidates.Count });
@@ -590,7 +578,7 @@ namespace V2rayNSwitch
                                 if (back)
                                 {
                                     log("  内核已重启 —— 这条节点重测一次");
-                                    row = TestOneFast(ep, group, node, delay, log, idx, candidates.Count);
+                                    row = TestOneFast(group, node, delay, log, idx, candidates.Count);
                                     // 用新的 row 替换刚才那条失败记录
                                     r.Rows[r.Rows.Count - 1] = row;
                                     if (row.Ok)
@@ -649,11 +637,12 @@ namespace V2rayNSwitch
                 // ---- 一定切回原节点 ----
                 // 中途异常/取消也要恢复，否则用户就被留在某条随机线路上，
                 // 而他自己很可能不会发现（浏览器还能上网，只是路变了）。
-                if (ep != null && group != null && !string.IsNullOrEmpty(original) && original != group)
+                if (!string.IsNullOrEmpty(apiBase) && group != null && !string.IsNullOrEmpty(original) && original != group)
                 {
                     try
                     {
-                        ClashApi.Select(ep, group, original);
+                        string selErr;
+                        VeloApi.SelectNode(group, original, out selErr);
                         r.OriginalNode = original;
                     }
                     catch { }
@@ -675,27 +664,16 @@ namespace V2rayNSwitch
                    n == "direct" || n == "reject";
         }
 
-        static string PickGroup(Dictionary<string, ClashApi.ProxyInfo> proxies, string mode, Action<string> log)
+        static string PickGroup(Dictionary<string, VeloApi.ProxyNode> proxies, string mode, Action<string> log)
         {
-            // global 模式下所有流量走 GLOBAL 组，改别的组不起作用
-            ClashApi.ProxyInfo p;
+            VeloApi.ProxyNode p;
             if (string.Equals(mode, "global", StringComparison.OrdinalIgnoreCase) &&
                 proxies.TryGetValue("GLOBAL", out p) && p != null && p.All.Count > 0)
             {
-                // ⚠ 但要先看 GLOBAL 里装的是不是真节点。
-                //
-                // v2rayN 的 GLOBAL 组只有 [proxy, DIRECT, REJECT] 三个 ——
-                // 「proxy」是个**子组**，不是节点。此时在 GLOBAL 上切节点
-                // 没有意义（下面 candidates 会被 IsGroup 全滤掉，一个也测不了，
-                // 报「组 GLOBAL 里没有可测的节点」）。
-                //
-                // 所以先数一下 GLOBAL 里有多少「真节点」：
-                // 既不是组，也不是内置的 DIRECT/REJECT（那两个 type 是
-                // Direct/Reject，IsGroup 为 false，但它们根本不能测速）。
                 int realNodes = 0;
                 foreach (var name in p.All)
                 {
-                    ClashApi.ProxyInfo sub;
+                    VeloApi.ProxyNode sub;
                     if (!proxies.TryGetValue(name, out sub) || sub == null) continue;
                     if (sub.IsGroup) continue;
                     var t = (sub.Type ?? "").ToLowerInvariant();
@@ -706,14 +684,12 @@ namespace V2rayNSwitch
                 if (log != null) log("GLOBAL 组里没有真节点（只有子组/DIRECT/REJECT）→ 改用 proxy 组");
             }
 
-            // rule 模式下，找名字最像「主选择组」的那个
             foreach (var want in new[] { "proxy", "PROXY", "Proxy", "节点选择", "全球直连", "GLOBAL" })
             {
                 if (proxies.TryGetValue(want, out p) && p != null && p.IsGroup && p.All.Count > 0)
                     return want;
             }
 
-            // 兜底：任意一个 Selector
             foreach (var kv in proxies)
                 if (kv.Value != null && kv.Value.IsGroup &&
                     string.Equals(kv.Value.Type, "selector", StringComparison.OrdinalIgnoreCase) &&
@@ -731,14 +707,7 @@ namespace V2rayNSwitch
             public int Total;
         }
 
-        /// <summary>
-        /// 前台：切节点 → 取 IP/CfCountry/Google（不查风险画像）。
-        ///
-        /// 用 ClaudeExit.ProbeTrace 一次 cdn-cgi/trace 同时拿 ip + cfCountry
-        /// （原来要 QueryIpOnly + ProbeCfLoc 两次串行请求，每条省最多 6s）。
-        /// 失败回退 Core.QueryIpOnly，cfCountry 留空。
-        /// </summary>
-        static Row TestOneFast(ClashApi.Endpoint ep, string group, string node,
+        static Row TestOneFast(string group, string node,
                                Dictionary<string, int> delay, Action<string> log, int idx, int total)
         {
             var row = new Row { Node = node };
@@ -746,30 +715,22 @@ namespace V2rayNSwitch
             int d;
             if (delay.TryGetValue(node, out d)) row.DelayMs = d;
 
-            if (!ClashApi.Select(ep, group, node))
+            string selErr;
+            if (!VeloApi.SelectNode(group, node, out selErr))
             {
                 row.Note = "切换失败";
                 return row;
             }
-            // 内核切换是立即生效的，但新连接建立要一点点时间
             if (!SleepCancelable(350)) { row.Note = "已取消"; return row; }
 
             string ip = null, cf = "";
-            try
-            {
-                if (ClaudeExit.ProbeTrace(IpBudgetMs, out ip, out cf))
-                {
-                    // 成功：ip 与 cf 都有了
-                }
-            }
-            catch { }
+            try { ClaudeExit.ProbeTrace(IpBudgetMs, out ip, out cf); } catch { }
 
             if (string.IsNullOrEmpty(ip))
             {
                 if (Cancel) { row.Note = "已取消"; return row; }
-                // 失败重试一次（见 TestOne 旧注释：切完立刻取 IP 太快）
                 if (!SleepCancelable(1500)) { row.Note = "已取消"; return row; }
-                ClashApi.Select(ep, group, node);
+                VeloApi.SelectNode(group, node, out selErr);
                 if (!SleepCancelable(500)) { row.Note = "已取消"; return row; }
                 try
                 {
@@ -787,16 +748,57 @@ namespace V2rayNSwitch
             row.Ip = ip;
             if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
 
-            // Google 探测依赖当前出口路由 —— 必须在切下一条前做
             try
             {
                 string note;
-                row.Google = Mihomo.ProbeGoogle(0, out note);
+                row.Google = ProbeGoogle(out note);
                 row.GoogleNote = note;
             }
             catch { }
 
             return row;
+        }
+
+        /// <summary>探测当前出口对 Google 搜索的信任度（1=正常，2=被拦/验证码，0=未知）。</summary>
+        static int ProbeGoogle(out string note)
+        {
+            note = "";
+            var curl = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+            var tmp = Path.Combine(Path.GetTempPath(),
+                "cs-g-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".txt");
+            try
+            {
+                var args = "-s -L -m 12 " +
+                           "-A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\" " +
+                           "-o \"" + tmp + "\" -w \"%{http_code}\" " +
+                           "\"https://www.google.com/search?q=test\"";
+                var code = (Util.Run(curl, args, 18000) ?? "").Trim();
+                var body = "";
+                try { if (File.Exists(tmp)) body = File.ReadAllText(tmp); } catch { }
+
+                if (string.IsNullOrEmpty(code) || code == "000") { note = "Google 没响应"; return 0; }
+                if (code == "429") { note = "Google 限流（429）"; return 2; }
+                if (body.IndexOf("/sorry/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    body.IndexOf("unusual traffic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    body.IndexOf("detected unusual", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    note = "Google 判定异常流量";
+                    return 2;
+                }
+                if (body.IndexOf("captcha", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    body.IndexOf("<form", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    note = "Google 要验证码";
+                    return 2;
+                }
+                if (code == "200") { note = "正常"; return 1; }
+                note = "HTTP " + code;
+                return 0;
+            }
+            catch { note = "探测失败"; return 0; }
+            finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
         }
 
         /// <summary>可取消的 sleep：每 100ms 检查一次 Cancel，取消立即返回 false</summary>
@@ -845,15 +847,6 @@ namespace V2rayNSwitch
             }
         }
 
-        static Row TestOne(ClashApi.Endpoint ep, string group, string node,
-                           Dictionary<string, int> delay, Action<string> log, int idx, int total)
-        {
-            var row = TestOneFast(ep, group, node, delay, log, idx, total);
-            if (row.Ok) PopulateRisk(row);
-            Report(log, row, idx, total);
-            return row;
-        }
-
         static void Report(Action<string> log, Row row, int idx, int total)
         {
             if (log == null) return;
@@ -892,54 +885,6 @@ namespace V2rayNSwitch
                 case 0: return "低";
                 default: return "未知";
             }
-        }
-
-        /// <summary>
-        /// 用「已经收集好的行」直接出结论。
-        ///
-        /// 存在的理由：有些客户端（Clash Plus 就是）把 config.yaml 和
-        /// shared_preferences.json 都自己管着，外部程序既改不动也开不了控制接口。
-        /// 那种情况下没法自动切节点，只能让用户自己点着换，
-        /// 程序负责「每换一条就自动测一次」，最后用这个函数排序出结论。
-        /// </summary>
-        public static Result FromRows(List<Row> rows)
-        {
-            var r = new Result();
-            r.Rows = rows;
-            r.Ok = rows != null && rows.Count > 0;
-            BuildRanking(r);
-            if (r.Ranked.Count == 0) r.Error = "一条都没测出出口 IP";
-            return r;
-        }
-
-        /// <summary>测一条已经知道出口 IP 的线路（给「跟随模式」用）</summary>
-        public static Row Probe(string ip, string label)
-        {
-            var row = new Row { Node = label, Ip = ip };
-            PopulateRisk(row);
-            // 跟随模式 / 独立 probe：当前出口就是这条线的 IP，
-            // 可以安全地再问一次 Cloudflare loc（后台 worker 里不能这样做 ——
-            // 前台已切到下一条，探到的是别的节点）。
-            try
-            {
-                var cf = ClaudeExit.ProbeCfLoc();
-                if (!string.IsNullOrEmpty(cf)) row.CfCountry = cf.ToUpperInvariant();
-            }
-            catch { }
-            return row;
-        }
-
-        /// <summary>
-        /// Google 那一列的短标签。
-        ///
-        /// 用符号而不是文字，是为了让表格在日志区那点宽度里还能对齐 ——
-        /// 「被拦」两个字会把后面所有列都挤歪。
-        /// </summary>
-        static string GoogleText(Row row)
-        {
-            if (row.Google == 1) return "G:通 ";
-            if (row.Google == 2) return "G:拦 ";
-            return "G:?  ";
         }
 
         // =================================================================

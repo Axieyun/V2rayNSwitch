@@ -278,11 +278,23 @@ namespace V2rayNSwitch
 
         public class ProxyNode
         {
-            public string Name;
-            public string Type;
+            public string Name = "";
+            public string Type = "";
+            public string Now = "";
+            public List<string> All = new List<string>();
             public int Delay = -1;      // 最近一次延迟（history 最后一条）
             public string LastTime;
             public bool Udp;
+
+            public bool IsGroup
+            {
+                get
+                {
+                    var t = (Type ?? "").ToLowerInvariant();
+                    return t == "selector" || t == "urltest" || t == "fallback" ||
+                           t == "loadbalance" || t == "relay";
+                }
+            }
         }
 
         public class ProxyGroup
@@ -291,6 +303,56 @@ namespace V2rayNSwitch
             public string Type;
             public string Now;
             public List<string> All = new List<string>();
+        }
+
+        /// <summary>读全部代理并补齐 proxy / GLOBAL 组信息（供节点体检使用）。</summary>
+        public static Dictionary<string, ProxyNode> GetProxiesWithGroups()
+        {
+            var nodes = GetProxies(null);
+            if (nodes == null || nodes.Count == 0) return null;
+            foreach (var gname in new[] { "proxy", "GLOBAL" })
+            {
+                var g = GetGroup(gname, null);
+                if (g == null || string.IsNullOrEmpty(g.Name)) continue;
+                ProxyNode existing;
+                int gDelay = (g.Type != null && nodes.TryGetValue(gname, out existing)) ? existing.Delay : -1;
+                nodes[gname] = new ProxyNode
+                {
+                    Name = g.Name,
+                    Type = g.Type ?? "",
+                    Now = g.Now ?? "",
+                    All = g.All ?? new List<string>(),
+                    Delay = gDelay,
+                };
+            }
+            return nodes;
+        }
+
+        /// <summary>优先用 history 缓存延迟；覆盖率不足一半时现场调内核并发测速。</summary>
+        public static Dictionary<string, int> GroupDelayAuto(string group, int timeoutMs)
+        {
+            var res = new Dictionary<string, int>();
+            var nodes = GetProxies(null);
+            int nodeCount = 0;
+            if (nodes != null)
+            {
+                foreach (var kv in nodes)
+                {
+                    if (kv.Value.Delay > 0) res[kv.Key] = kv.Value.Delay;
+                    if (!kv.Value.IsGroup && kv.Key != "DIRECT" && kv.Key != "REJECT"
+                        && kv.Key != "GLOBAL" && kv.Key != "proxy")
+                        nodeCount++;
+                }
+            }
+            bool needProbe = res.Count == 0 || (nodeCount > 0 && res.Count * 2 < nodeCount);
+            if (needProbe && !string.IsNullOrEmpty(group))
+            {
+                var probe = GroupDelay(group, Math.Max(2000, timeoutMs), null);
+                if (probe != null)
+                    foreach (var kv in probe)
+                        if (kv.Value > 0) res[kv.Key] = kv.Value;
+            }
+            return res;
         }
 
         /// <summary>读全部节点（/proxies）</summary>
@@ -530,23 +592,206 @@ namespace V2rayNSwitch
         }
 
         // ---------------------------------------------------------------
-        // HTTP 底层（curl.exe —— .NET 栈在这个环境下会挂）
+        // 热重载 / 规则 / 活跃连接 / DNS 查询（全程不重启 v2rayN）
         // ---------------------------------------------------------------
 
-        /// <summary>URL 的 Host 是否是本机回环（127.0.0.1 / localhost / ::1）</summary>
-        static bool IsLoopbackHost(string url)
+        public class ReloadResult
         {
+            public bool Ok;
+            public bool Unchanged;
+            public List<string> Applied = new List<string>();
+            public List<string> NeedRestart = new List<string>();
+            public int ProxiesChanged;
+            public string Error = "";
+        }
+
+        /// <summary>
+        /// 通知正在运行的 velocore 原地热重载配置文件（PUT /configs?force=true），
+        /// 不停止也不重启 v2rayN 或内核进程。
+        /// </summary>
+        public static ReloadResult ReloadConfig(string configPath)
+        {
+            var r = new ReloadResult();
+            if (string.IsNullOrEmpty(Base) || string.IsNullOrEmpty(configPath))
+            {
+                r.Error = "控制接口或配置路径为空";
+                return r;
+            }
             try
             {
-                var u = new Uri(url);
-                var h = u.Host.Trim('[', ']');
-                if (string.Equals(h, "127.0.0.1", StringComparison.OrdinalIgnoreCase)) return true;
-                if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase)) return true;
-                if (string.Equals(h, "::1", StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
+                var body = "{\"path\":" + JsonStr(configPath) + "}";
+                var resp = Http("PUT", Base + "/configs?force=true", body, 15000);
+                if (resp == null)
+                {
+                    r.Error = string.IsNullOrEmpty(LastError) ? "热重载请求失败" : LastError;
+                    return r;
+                }
+                if (resp.Trim().Length == 0)
+                {
+                    // 部分 Clash 兼容实现返回 204 空响应体
+                    r.Ok = true;
+                    return r;
+                }
+                var d = Util.ParseJson(resp);
+                if (d == null)
+                {
+                    r.Error = "热重载返回非 JSON: " + Util.Truncate(resp.Trim(), 120);
+                    return r;
+                }
+                object o;
+                if (d.TryGetValue("ok", out o) && o != null)
+                {
+                    try { r.Ok = Convert.ToBoolean(o); } catch { }
+                }
+                if (!r.Ok && d.TryGetValue("message", out o) && o != null)
+                {
+                    r.Error = "" + o;
+                    return r;
+                }
+                if (d.TryGetValue("unchanged", out o) && o != null)
+                {
+                    try { r.Unchanged = Convert.ToBoolean(o); } catch { }
+                }
+                if (d.TryGetValue("applied", out o) && o != null)
+                    foreach (var s in Core.ToStrArray(o))
+                        if (!string.IsNullOrEmpty(s)) r.Applied.Add(s);
+                if (d.TryGetValue("needRestart", out o) && o != null)
+                    foreach (var s in Core.ToStrArray(o))
+                        if (!string.IsNullOrEmpty(s)) r.NeedRestart.Add(s);
+                if (d.TryGetValue("proxies", out o))
+                {
+                    var pd = Core.AsDict(o);
+                    if (pd != null)
+                    {
+                        r.ProxiesChanged = V2Config.GetInt(pd, "added", 0)
+                            + V2Config.GetInt(pd, "removed", 0)
+                            + V2Config.GetInt(pd, "changed", 0);
+                    }
+                }
+                return r;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                r.Error = ex.Message;
+                return r;
+            }
         }
+
+        public class RuleEntry
+        {
+            public string Type = "";
+            public string Payload = "";
+            public string Proxy = "";
+        }
+
+        /// <summary>读内核当前生效的路由规则（GET /rules）。</summary>
+        public static List<RuleEntry> GetRules()
+        {
+            var list = new List<RuleEntry>();
+            if (string.IsNullOrEmpty(Base)) return list;
+            try
+            {
+                var s = Http("GET", Base + "/rules", null, 8000);
+                if (string.IsNullOrEmpty(s)) return list;
+                var d = Util.ParseJson(s);
+                object o;
+                if (d == null || !d.TryGetValue("rules", out o) || o == null) return list;
+                var arr = o as ArrayList;
+                if (arr == null && o is object[]) arr = new ArrayList((object[])o);
+                if (arr == null) return list;
+                foreach (var it in arr)
+                {
+                    var rd = it as Dictionary<string, object>;
+                    if (rd == null) continue;
+                    list.Add(new RuleEntry
+                    {
+                        Type = V2Config.GetStr(rd, "type", ""),
+                        Payload = V2Config.GetStr(rd, "payload", ""),
+                        Proxy = V2Config.GetStr(rd, "proxy", ""),
+                    });
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        public class ConnectionEntry
+        {
+            public string Host = "";
+            public string SniffHost = "";
+            public string Network = "";
+            public string Rule = "";
+        }
+
+        /// <summary>读内核当前活跃连接（GET /connections），用于评估单 IP OpenAI 并发数。</summary>
+        public static List<ConnectionEntry> GetConnections()
+        {
+            var list = new List<ConnectionEntry>();
+            if (string.IsNullOrEmpty(Base)) return list;
+            try
+            {
+                var s = Http("GET", Base + "/connections", null, 6000);
+                if (string.IsNullOrEmpty(s)) return list;
+                var d = Util.ParseJson(s);
+                object o;
+                if (d == null || !d.TryGetValue("connections", out o) || o == null) return list;
+                var arr = o as ArrayList;
+                if (arr == null && o is object[]) arr = new ArrayList((object[])o);
+                if (arr == null) return list;
+                foreach (var it in arr)
+                {
+                    var cd = it as Dictionary<string, object>;
+                    if (cd == null) continue;
+                    var entry = new ConnectionEntry
+                    {
+                        Rule = V2Config.GetStr(cd, "rule", ""),
+                    };
+                    var meta = V2Config.GetDict(cd, "metadata");
+                    if (meta != null)
+                    {
+                        entry.Host = V2Config.GetStr(meta, "host", "");
+                        entry.SniffHost = V2Config.GetStr(meta, "sniffHost", "");
+                        entry.Network = V2Config.GetStr(meta, "network", "");
+                    }
+                    list.Add(entry);
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        /// <summary>通过内核 DNS 接口查询域名解析结果（GET /dns/query）。</summary>
+        public static List<string> QueryDns(string domain, string qtype)
+        {
+            var answers = new List<string>();
+            if (string.IsNullOrEmpty(Base) || string.IsNullOrEmpty(domain)) return answers;
+            try
+            {
+                var url = Base + "/dns/query?name=" + Uri.EscapeDataString(domain)
+                        + "&type=" + Uri.EscapeDataString(string.IsNullOrEmpty(qtype) ? "A" : qtype);
+                var s = Http("GET", url, null, 6000);
+                if (string.IsNullOrEmpty(s)) return answers;
+                var d = Util.ParseJson(s);
+                object o;
+                if (d == null || !d.TryGetValue("Answer", out o) || o == null) return answers;
+                var arr = o as ArrayList;
+                if (arr == null && o is object[]) arr = new ArrayList((object[])o);
+                if (arr == null) return answers;
+                foreach (var it in arr)
+                {
+                    var ad = it as Dictionary<string, object>;
+                    if (ad == null) continue;
+                    var data = V2Config.GetStr(ad, "data", "");
+                    if (!string.IsNullOrEmpty(data)) answers.Add(data);
+                }
+            }
+            catch { }
+            return answers;
+        }
+
+        // ---------------------------------------------------------------
+        // HTTP 底层（curl.exe —— .NET 栈在这个环境下会挂）
+        // ---------------------------------------------------------------
 
         /// <summary>
         /// 本机回环直连（HttpWebRequest，显式 Proxy=null）。
@@ -652,7 +897,7 @@ namespace V2rayNSwitch
 
         static string Http(string method, string url, string body, int timeoutMs)
         {
-            if (IsLoopbackHost(url))
+            if (Util.IsLoopbackUrl(url))
             {
                 int lbCode;
                 var lb = HttpLoopback(method, url, body, false, timeoutMs, out lbCode);
@@ -670,7 +915,7 @@ namespace V2rayNSwitch
 
         static int HttpCode(string method, string url, string body, int timeoutMs)
         {
-            if (IsLoopbackHost(url))
+            if (Util.IsLoopbackUrl(url))
             {
                 int lbCode;
                 HttpLoopback(method, url, body, true, timeoutMs, out lbCode);
@@ -777,12 +1022,6 @@ namespace V2rayNSwitch
                     try { File.Delete(bodyFile); } catch { }
                 }
             }
-        }
-
-        /// <summary>为 ProcessStartInfo.Arguments 安全地引用单个参数。</summary>
-        static string QuoteArgument(string value)
-        {
-            return Util.QuoteArgument(value);
         }
 
         /// <summary>JSON 字符串字面量（转义引号和反斜杠）</summary>

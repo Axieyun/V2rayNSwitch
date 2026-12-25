@@ -165,9 +165,6 @@ namespace V2rayNSwitch
 
             public string ActiveNode;         // IndexId 指向的节点（guid 形式，需要查 db）
             public bool EnableLog;
-
-            public string TimeZone;           // 不在 v2rayN 里，留给主程序用
-            public string Error;
         }
 
         public static GuiConfig ReadGui(out string error)
@@ -290,6 +287,7 @@ namespace V2rayNSwitch
 
                     File.Replace(tmp, GuiConfigPath, null);
                     tmp = null;
+                    CodexEnv.InvalidateCache();
                     return true;
                 }
                 catch (Exception ex)
@@ -442,6 +440,13 @@ namespace V2rayNSwitch
             if (d == null || !d.TryGetValue(key, out v) || v == null) return def;
             if (v is bool) return (bool)v;
             try { return Convert.ToBoolean(v); } catch { return def; }
+        }
+
+        public static bool HasValue(Dictionary<string, object> d, string key)
+        {
+            object v;
+            return d != null && d.TryGetValue(key, out v) && v != null
+                   && !string.IsNullOrEmpty(v.ToString());
         }
 
         static bool GetBool(Dictionary<string, object> d, string sub, string key, bool def)

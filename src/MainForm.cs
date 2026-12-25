@@ -391,6 +391,10 @@ namespace V2rayNSwitch
                         c.ForeColor = t.TextMuted;
                     else if (c.ForeColor == Theme.Dark().TextSecondary || c.ForeColor == Theme.Light().TextSecondary)
                         c.ForeColor = t.TextSecondary;
+                    // 状态卡里的标签底色要跟卡片一致（Bg2）—— 否则卡片是 Bg2、标签是
+                    // 区块的 Bg1，切亮色主题后会更明显
+                    if (string.Equals(c.Tag as string, "status-card-label", StringComparison.Ordinal))
+                        c.BackColor = t.Bg2;
                 }
                 else if (c is ComboBox || c is TextBox)
                 {
@@ -1063,7 +1067,7 @@ namespace V2rayNSwitch
 
         async Task RunLightDiagnosisAsync()
         {
-            if (_diagnosing || _switching) return;
+            if (_diagnosing || _switching || _codexBusy) return;
             try
             {
                 var exit = _exit;
@@ -1092,13 +1096,16 @@ namespace V2rayNSwitch
         /// </summary>
         async Task RunDiagnosisAsync()
         {
-            if (_diagnosing || _switching || !_btnProxy.Enabled || !_btnDnsLeak.Enabled || NodeScan.Running)
+            if (_diagnosing || _switching || _codexBusy || !_btnProxy.Enabled || !_btnDnsLeak.Enabled || NodeScan.Running)
             {
                 Log("正在切换或检测，请稍后再试。", Skin.Cur.Warning);
                 return;
             }
             _diagnosing = true;
             _btnDiagnose.Enabled = _btnDnsLeak.Enabled = _btnProxy.Enabled = _btnLocal.Enabled = _btnNodeScan.Enabled = false;
+            if (_btnCodexSetup != null) _btnCodexSetup.Enabled = false;
+            if (_btnCodexUndo != null) _btnCodexUndo.Enabled = false;
+            if (_btnCodexCheck != null) _btnCodexCheck.Enabled = false;
             _btnDiagnose.Text = "诊断中…";
             Log("开始只读诊断 · 查询实际出口并进行 5 轮 DNS 检测", Skin.Cur.Info);
             try
@@ -1165,6 +1172,9 @@ namespace V2rayNSwitch
                 {
                     _btnDiagnose.Text = "诊断";
                     _btnDiagnose.Enabled = _btnDnsLeak.Enabled = _btnProxy.Enabled = _btnLocal.Enabled = _btnNodeScan.Enabled = true;
+                    if (_btnCodexSetup != null) _btnCodexSetup.Enabled = true;
+                    if (_btnCodexCheck != null) _btnCodexCheck.Enabled = true;
+                    RefreshCodexLabel();
                 }
             }
         }
@@ -1216,7 +1226,7 @@ namespace V2rayNSwitch
 
         async Task RunSwitchAsync(SwitchMode mode)
         {
-            if (_switching || _diagnosing || !_btnDnsLeak.Enabled)
+            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled)
             {
                 LogWarn("已有切换或 DNS 检测在运行，请稍后再试。");
                 return;
@@ -1295,6 +1305,7 @@ namespace V2rayNSwitch
                     else LogWarn(label + result + "，请查看上方日志或点击诊断。");
                     RefreshStatus();
                     RefreshIpv6Label();
+                    RefreshCodexLabel();
                 }
             }
         }
@@ -1303,6 +1314,9 @@ namespace V2rayNSwitch
         {
             _btnDnsLeak.Enabled = _btnDiagnose.Enabled = _btnProxy.Enabled = _btnLocal.Enabled
                 = _btnRefresh.Enabled = _btnElevate.Enabled = !busy;
+            if (_btnCodexSetup != null) _btnCodexSetup.Enabled = !busy;
+            if (_btnCodexUndo != null) _btnCodexUndo.Enabled = !busy && CodexEnv.HasUndoSnapshot();
+            if (_btnCodexCheck != null) _btnCodexCheck.Enabled = !busy;
             _statusLabel.Text = text;
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
@@ -1407,6 +1421,11 @@ namespace V2rayNSwitch
 
         async Task ToggleIpv6Async(bool enable)
         {
+            if (_switching || _diagnosing || _codexBusy)
+            {
+                LogWarn("已有切换或检测在运行，请稍后再试。");
+                return;
+            }
             Log("", Skin.Cur.TextMuted);
 
             if (!Core.IsElevated())
@@ -1554,13 +1573,36 @@ namespace V2rayNSwitch
             try
             {
                 var s = CodexEnv.Inspect();
-                if (s.AllOk)
+                if (s.ReadFailed)
                 {
-                    fb.SubText = "已配好";
-                    fb.SubColor = Color.FromArgb(200, 190, 255, 220);
+                    fb.SubText = "（读取失败）";
+                    fb.SubColor = Color.FromArgb(200, 255, 180, 180);
                 }
-                else if (s.Fingerprint || s.BlockQuic || s.OpenAiRules || s.SplitDns
-                    || s.TunOn || s.Ipv6Off || s.MuxConcurrency >= 1)
+                else if (s.AllOk)
+                {
+                    var rt = CodexEnv.InspectRuntime();
+                    if (rt.BinExists && !rt.AllOk)
+                    {
+                        fb.SubText = "配置已写 · 点击热应用";
+                        fb.SubColor = Color.FromArgb(220, 255, 226, 150);
+                    }
+                    else
+                    {
+                        fb.SubText = "已配好";
+                        fb.SubColor = Color.FromArgb(200, 190, 255, 220);
+                    }
+                }
+                else if (!s.DnsServersSafe)
+                {
+                    fb.SubText = "DNS 基础项异常 · 点击修复";
+                    fb.SubColor = Color.FromArgb(220, 255, 180, 180);
+                }
+                else if (s.IsLegacyQuicOnly)
+                {
+                    fb.SubText = "旧策略(QUIC) · 点击更新";
+                    fb.SubColor = Color.FromArgb(220, 255, 226, 150);
+                }
+                else if (s.AnyConfigured)
                 {
                     fb.SubText = "部分已配 · 点击补全";
                     fb.SubColor = Color.FromArgb(220, 255, 226, 150);
@@ -1581,36 +1623,37 @@ namespace V2rayNSwitch
         }
 
         /// <summary>
-        /// 一键设置 Codex 使用环境。
-        ///
-        /// 会停掉 v2rayN 再拉起来（配置要完整重启才重新生成 config.json）。
-        /// 所以先弹一个确认框 —— 别让用户正在用的时候被无提示断线。
+        /// 一键设置 Codex 使用环境（全程不停止、不重启 v2rayN，热重载生效）。
         /// </summary>
         async Task RunCodexSetupAsync()
         {
-            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled)
+            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled || NodeScan.Running || CodexEnv.Running)
             {
                 LogWarn("已有切换或检测在运行，请稍后再试。");
                 return;
             }
 
+            var elevNote = Core.IsElevated()
+                ? "  · 当前已是管理员：会顺手关闭物理网卡 IPv6 并应用浏览器 WebRTC 防泄露\n\n"
+                : "  · 当前不是管理员：v2rayN/内核配置仍会直接热应用（无需 UAC），仅跳过物理网卡 IPv6 与浏览器注册表 WebRTC\n\n";
+
             var r = MessageBox.Show(
-                "一键设置 Codex 使用环境会：\n\n" +
-                "  · 停掉 v2rayN 再重新启动（会断当前连接几秒）\n" +
-                "  · 写 TLS 指纹 chrome / QUIC auto / OpenAI 分流 / 分路 DNS / 禁 IPv6\n" +
-                "  · 以管理员身份运行时，顺手关掉物理网卡的 IPv6\n\n" +
-                "会先保存一次可回滚快照，之后可点「回滚 Codex」。\n" +
+                "一键设置 Codex 使用环境（全程不停止、不重启 v2rayN，不中断连接）：\n\n" +
+                "  · 写入 guiNConfig + binConfigs\\config.json + velo-nodes.conf\n" +
+                "  · 热重载 21 条 OpenAI 置顶分流、TLS 指纹 chrome、分路 DoH DNS、QUIC auto、禁 IPv6、Mux 复用\n" +
+                elevNote +
+                "会先保存一次完整回滚快照，之后可无重启点「回滚 Codex」。\n" +
                 "不会改节点订阅、不改你选的节点。\n" +
                 "继续吗？",
                 "一键设置 Codex 环境", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (r != DialogResult.Yes) return;
 
-            SetCodexBusy(true);
+            SetCodexBusy(true, "正在热应用 Codex 环境（不重启 v2rayN）…");
             _btnCodexSetup.Text = "设置中…";
             Log("", Skin.Cur.TextMuted);
+            bool ok = false;
             try
             {
-                bool ok = false;
                 await Task.Run(delegate
                 {
                     ok = CodexEnv.Apply(delegate(string m)
@@ -1619,14 +1662,12 @@ namespace V2rayNSwitch
                     });
                 });
 
-                // 内核基址可能随重启变了，重新发现一下控制接口
-                try { Core.Initialize(); } catch { }
                 await RefreshStatusAsync(false);
                 RefreshIpv6Label();
                 RefreshCodexLabel();
 
-                if (ok) LogOk("Codex 环境已生效");
-                else LogWarn("Codex 环境没完全生效 —— 看上面的 ✗ 行");
+                if (ok) LogOk("Codex 环境已无重启应用（可点「Codex 11项检测」验证全部 11 项）");
+                else LogWarn("Codex 环境未完全达标 —— 看上面的日志");
             }
             catch (Exception ex)
             {
@@ -1634,16 +1675,16 @@ namespace V2rayNSwitch
             }
             finally
             {
-                SetCodexBusy(false);
+                SetCodexBusy(false, ok ? "Codex 环境已应用（未重启 v2rayN）" : "Codex 环境未完全达标");
                 _btnCodexSetup.Text = "Codex 环境";
                 RefreshCodexLabel();
             }
         }
 
-        /// <summary>回滚最近一次 Codex 环境设置，恢复配置和物理 IPv6 快照。</summary>
+        /// <summary>回滚最近一次 Codex 环境设置，全程不停止、不重启 v2rayN。</summary>
         async Task RunCodexUndoAsync()
         {
-            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled)
+            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled || NodeScan.Running || CodexEnv.Running)
             {
                 LogWarn("已有切换或检测在运行，请稍后再试。");
                 return;
@@ -1656,16 +1697,17 @@ namespace V2rayNSwitch
             }
 
             var r = MessageBox.Show(
-                "这会恢复最近一次 Codex 设置前的 guiNConfig 和物理 IPv6 状态，\n" +
-                "并重启 v2rayN（当前连接会中断几秒）。继续吗？",
+                "这会恢复最近一次 Codex 设置前的 guiNConfig、运行配置、WebRTC 和物理 IPv6 状态，\n" +
+                "并原地热重载内核（全程不停止、不重启 v2rayN）。继续吗？",
                 "回滚 Codex 环境", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (r != DialogResult.Yes) return;
 
-            SetCodexBusy(true);
+            SetCodexBusy(true, "正在无重启回滚 Codex 环境…");
+            if (_btnCodexUndo != null) _btnCodexUndo.Text = "回滚中…";
             Log("", Skin.Cur.TextMuted);
+            bool ok = false;
             try
             {
-                bool ok = false;
                 await Task.Run(delegate
                 {
                     ok = CodexEnv.Undo(delegate(string m)
@@ -1674,12 +1716,11 @@ namespace V2rayNSwitch
                     });
                 });
 
-                try { Core.Initialize(); } catch { }
                 await RefreshStatusAsync(false);
                 RefreshIpv6Label();
                 RefreshCodexLabel();
-                if (ok) LogOk("Codex 环境已回滚");
-                else LogWarn("Codex 环境回滚未完全验证 —— 看上面的日志");
+                if (ok) LogOk("Codex 环境已无重启回滚");
+                else LogWarn("Codex 环境回滚未完全完成 —— 看上面的日志");
             }
             catch (Exception ex)
             {
@@ -1687,12 +1728,82 @@ namespace V2rayNSwitch
             }
             finally
             {
-                SetCodexBusy(false);
+                SetCodexBusy(false, ok ? "Codex 环境已回滚（未重启 v2rayN）" : "Codex 环境回滚未完全完成");
+                if (_btnCodexUndo != null) _btnCodexUndo.Text = "回滚 Codex";
                 RefreshCodexLabel();
             }
         }
 
-        void SetCodexBusy(bool busy)
+        /// <summary>运行《Codex 稳定使用指南》11 项全项实测体检（只读，不重启 v2rayN）。</summary>
+        async Task RunCodexCheckAsync()
+        {
+            if (_switching || _diagnosing || _codexBusy || NodeScan.Running || (_btnCodexCheck != null && !_btnCodexCheck.Enabled))
+            {
+                LogWarn("已有切换或检测在运行，请稍后再试。");
+                return;
+            }
+
+            if (_btnCodexCheck != null)
+            {
+                _btnCodexCheck.Enabled = false;
+                _btnCodexCheck.Text = "检测中…";
+            }
+            Log("", Skin.Cur.TextMuted);
+            Log("开始 Codex 11 项完整环境体检（只读，不重启 v2rayN）…", Skin.Cur.Info);
+            try
+            {
+                var rep = await Task.Run(() => CodexCheck.Run(m => Log("  " + m, Skin.Cur.TextMuted)));
+                if (IsDisposed || Disposing) return;
+
+                Log("", Skin.Cur.TextMuted);
+                Log("Codex 11 项体检结果  " + rep.CheckedAt.ToString("HH:mm:ss")
+                    + "  （" + rep.PassCount + " 通过 · " + rep.WarnCount + " 提醒 · " + rep.FailCount + " 异常）",
+                    rep.FailCount > 0 ? Skin.Cur.Danger : (rep.WarnCount > 0 ? Skin.Cur.Warning : Skin.Cur.Success));
+                if (!string.IsNullOrEmpty(rep.CurrentNode))
+                    Log("  当前节点  " + rep.CurrentNode
+                        + (string.IsNullOrEmpty(rep.CurrentTransport) ? "" : " (" + rep.CurrentTransport + ")"),
+                        Skin.Cur.TextSecondary);
+
+                for (int i = 0; i < rep.Items.Count; i++)
+                {
+                    var it = rep.Items[i];
+                    var mark = it.Status == CodexCheck.Grade.Pass ? "✓" : (it.Status == CodexCheck.Grade.Warn ? "!" : "✗");
+                    var col = it.Status == CodexCheck.Grade.Pass ? Skin.Cur.Success
+                        : (it.Status == CodexCheck.Grade.Warn ? Skin.Cur.Warning : Skin.Cur.Danger);
+                    Log(string.Format("  [{0}] {1,2}. {2} —— {3}", mark, it.Number, it.Title, it.Summary), col);
+                    if (!string.IsNullOrEmpty(it.Detail))
+                        Log("        " + it.Detail, Skin.Cur.TextMuted);
+                }
+
+                if (rep.RecommendedNodes.Count > 0)
+                {
+                    Log("  推荐备用 TCP 节点（来自本地体检记录）：", Skin.Cur.Info);
+                    for (int i = 0; i < rep.RecommendedNodes.Count; i++)
+                        Log("    · " + rep.RecommendedNodes[i], Skin.Cur.TextSecondary);
+                }
+
+                if (rep.FailCount == 0 && rep.WarnCount == 0)
+                    LogOk("全部 11 项 Codex 环境指标均通过");
+                else if (rep.FailCount == 0)
+                    LogWarn("无阻断异常，有 " + rep.WarnCount + " 项可优化提醒");
+                else
+                    LogErr("发现 " + rep.FailCount + " 项关键异常 —— 建议先点「Codex 环境」热修复或更换节点");
+            }
+            catch (Exception ex)
+            {
+                LogErr("Codex 11 项体检失败: " + ex.Message);
+            }
+            finally
+            {
+                if (!IsDisposed && !Disposing && _btnCodexCheck != null)
+                {
+                    _btnCodexCheck.Text = "Codex 11项检测";
+                    _btnCodexCheck.Enabled = !_switching && !_diagnosing && !_codexBusy;
+                }
+            }
+        }
+
+        void SetCodexBusy(bool busy, string statusText)
         {
             _codexBusy = busy;
             if (_btnProxy != null) _btnProxy.Enabled = !busy;
@@ -1701,9 +1812,16 @@ namespace V2rayNSwitch
             if (_btnIpRisk != null) _btnIpRisk.Enabled = !busy;
             if (_btnClaudeExit != null) _btnClaudeExit.Enabled = !busy;
             if (_btnNodeScan != null) _btnNodeScan.Enabled = !busy;
+            if (_btnCodexCheck != null) _btnCodexCheck.Enabled = !busy;
             if (_btnDiagnose != null) _btnDiagnose.Enabled = !busy;
+            if (_btnRefresh != null) _btnRefresh.Enabled = !busy;
+            if (_btnElevate != null) _btnElevate.Enabled = !busy;
+            if (_btnV6Off != null) _btnV6Off.Enabled = !busy;
+            if (_btnV6On != null) _btnV6On.Enabled = !busy;
             if (_btnCodexSetup != null) _btnCodexSetup.Enabled = !busy;
-            if (_btnCodexUndo != null) _btnCodexUndo.Enabled = !busy;
+            if (_btnCodexUndo != null) _btnCodexUndo.Enabled = !busy && CodexEnv.HasUndoSnapshot();
+            if (_statusLabel != null && !string.IsNullOrEmpty(statusText)) _statusLabel.Text = statusText;
+            Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
 
         async Task RunIpRiskAsync()
@@ -1916,19 +2034,6 @@ namespace V2rayNSwitch
         //   一次切换都不用程序去做，零风险，而且效果一样。
         // =====================================================================
 
-        readonly List<NodeScan.Row> _recRows = new List<NodeScan.Row>();
-        readonly HashSet<string> _recSeen = new HashSet<string>();
-        System.Windows.Forms.Timer _recTimer;
-        bool _recBusy;
-        bool _recording;
-
-        /// <summary>
-        /// 当前是「全量体检」在跑（NodeScan.Run），还是「跟随模式」在记录。
-        ///
-        /// `_recording` 这两个模式都会设 true —— 所以点按钮时**必须先分清**，
-        /// 否则「取消」会去走 StopNodeRecordAndRank（那只是停下来出报告，
-        /// 根本不会中断 NodeScan.Run）。
-        /// </summary>
         bool _scanRunning;
 
         void ToggleNodeScan()
@@ -1940,8 +2045,7 @@ namespace V2rayNSwitch
                 LogWarn("正在取消体检测试…（当前这条测完就停）");
                 return;
             }
-            if (!_recording) { var ignored = RunNodeScanAsync(); }
-            else StopNodeRecordAndRank();
+            var ignored = RunNodeScanAsync();
         }
 
         /// <summary>
@@ -1964,7 +2068,6 @@ namespace V2rayNSwitch
 
             Log("", Skin.Cur.TextMuted);
             Log("开始节点体检（每条节点单独实测，不碰你正在用的 v2rayN）…", Skin.Cur.Info);
-            _recording = true;
             _scanRunning = true;
             _btnNodeScan.Text = "取消";
             try
@@ -2043,116 +2146,10 @@ namespace V2rayNSwitch
             }
             finally
             {
-                _recording = false;
                 _scanRunning = false;
                 NodeScan.Cancel = false;
                 _btnNodeScan.Text = "节点体检";
             }
-        }
-
-        void StartNodeRecord()
-        {
-            _recRows.Clear();
-            _recSeen.Clear();
-            _recording = true;
-            _recBusy = false;
-
-            _btnNodeScan.Text = "结束并出结论";
-            Log("", Skin.Cur.TextMuted);
-            Log("节点体检（跟随模式）已开始", Skin.Cur.Info);
-            Log("  现在去 v2rayN 里逐个切换节点 —— 每换一个，程序会自动测一条。", Skin.Cur.TextSecondary);
-            Log("  什么时候换、换哪条都由你决定，切多少个都行。", Skin.Cur.TextSecondary);
-            Log("  测完回来点「结束并出结论」。", Skin.Cur.TextSecondary);
-
-            if (_recTimer == null)
-            {
-                _recTimer = new System.Windows.Forms.Timer { Interval = 5000 };
-                _recTimer.Tick += async (s, e) => await RecordTickAsync();
-            }
-            _recTimer.Start();
-
-            // 先把当前这条记上，别让用户白等一个周期
-            var t = new System.Windows.Forms.Timer { Interval = 250 };
-            t.Tick += async (s, e) =>
-            {
-                t.Stop();
-                t.Dispose();
-                await RecordTickAsync();
-            };
-            t.Start();
-        }
-
-        async Task RecordTickAsync()
-        {
-            if (!_recording || _recBusy) return;
-            _recBusy = true;
-            try
-            {
-                var ip = await Task.Run(() => Core.QueryIpOnly(3000));
-                if (string.IsNullOrEmpty(ip)) return;          // 切换瞬间可能取不到，下个周期再来
-                if (_recSeen.Contains(ip)) return;
-                _recSeen.Add(ip);
-
-                var label = "第 " + (_recRows.Count + 1) + " 条";
-                Log("  检测到新线路，正在查画像： " + ip, Skin.Cur.TextMuted);
-
-                var row = await Task.Run(() => NodeScan.Probe(ip, label));
-                _recRows.Add(row);
-
-                var color = row.Level >= 2 ? Skin.Cur.Danger
-                    : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-                Log("    [" + _recRows.Count + "] " + ip + "  " + row.LocText() + "  " + row.AttrText(), color);
-            }
-            catch { }
-            finally { _recBusy = false; }
-        }
-
-        void StopNodeRecordAndRank()
-        {
-            _recording = false;
-            if (_recTimer != null) _recTimer.Stop();
-            _btnNodeScan.Text = "节点体检";
-
-            Log("", Skin.Cur.TextMuted);
-            if (_recRows.Count == 0)
-            {
-                LogWarn("一条都没记录到 —— 体检期间出口 IP 没变过，或者取不到出口 IP");
-                return;
-            }
-
-            var result = NodeScan.FromRows(_recRows);
-
-            int i = 0;
-            Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("记录", 8) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 11) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + Util.PadVisual("协议", 8) + "出口属性",
-                Skin.Cur.TextMuted);
-            Log("  " + new string('-', 89), Skin.Cur.Bg4);
-            foreach (var row in result.Ranked)
-            {
-                i++;
-                var color = row.Level >= 2 ? Skin.Cur.Danger
-                    : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-                Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 8) + Util.PadVisual(row.Ip, 17) +
-                    Util.PadVisual(row.LocText(), 11) + Util.PadVisual(row.TrustCell(), 6) +
-                    Util.PadVisual(row.HumanCell(), 5) + Util.PadVisual(row.TransportCell(), 8) +
-                    row.AttrText(), color);
-            }
-
-            Log("", Skin.Cur.TextMuted);
-            var bestColor = result.Best != null && result.Best.Level >= 2 ? Skin.Cur.Danger
-                : (result.Best != null && result.Best.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
-            foreach (var line in result.Recommend.Split('\n'))
-                Log(line, line.StartsWith("推荐") ? bestColor : Skin.Cur.TextMuted);
-
-            Log("", Skin.Cur.TextMuted);
-            Log("  提示：出口 IP 一样的两条线其实是同一个出口（机房可能共用）—— 那种情况选延迟低的就行。",
-                Skin.Cur.TextMuted);
-
-            // 跟随模式也存盘（报告同样是 8 分钟级别的成果）
-            string saveErr;
-            if (NodeScanStore.Save(result, out saveErr))
-                Log("  已保存体检报告（下次可直接查看）", Skin.Cur.TextMuted);
-            else
-                LogWarn("  体检报告保存失败：" + saveErr);
         }
 
         async Task RunDnsLeakTestAsync()
@@ -2292,6 +2289,7 @@ namespace V2rayNSwitch
 
         async Task WatchTickAsync()
         {
+            if (_codexBusy || _switching || _diagnosing || CodexEnv.Running) return;
             try
             {
                 // 先查状态
@@ -2318,7 +2316,8 @@ namespace V2rayNSwitch
                 // 反复尝试改时区/语言/WebRTC —— 实测每 30 秒刷一次
                 // 「✗ 系统时区 → SE Asia Standard Time（失败）」，
                 // 全是噪音，还会真的干扰体检结果。
-                if (Core.AutoHealEnabled && _lastMode == SwitchMode.Proxy && !NodeScan.Running)
+                if (Core.AutoHealEnabled && _lastMode == SwitchMode.Proxy && !NodeScan.Running
+                    && !_codexBusy && !CodexEnv.Running)
                 {
                     var heals = await Task.Run(() =>
                         AutoHeal.Heal(snapshot.Status, snapshot.Exit, SwitchMode.Proxy,
@@ -2542,25 +2541,6 @@ namespace V2rayNSwitch
         {
             try { StopWatch(); } catch { }
             try { StopHeartbeat(); } catch { }
-
-            // 节点体检的跟随计时器 —— 原来漏了。
-            //
-            // 它和 _watchTimer 是两回事，StopWatch() 不管它。提权重启时如果
-            // 体检还在跟着，这个 Timer 会继续每 5 秒探一次出口 IP，
-            // 而它回调里 await 的 Task 仍持有 this 的引用 —— 于是在
-            // Application.Exit() 之后仍有可能往已释放的控件上写日志，
-            // 表现为退出瞬间抛 ObjectDisposedException。
-            try
-            {
-                if (_recTimer != null)
-                {
-                    _recTimer.Stop();
-                    _recTimer.Dispose();
-                    _recTimer = null;
-                }
-                _recording = false;
-            }
-            catch { }
 
             try
             {
