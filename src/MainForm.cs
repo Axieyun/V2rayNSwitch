@@ -46,6 +46,8 @@ namespace V2rayNSwitch
 
             SyncUiFromSettings();
             UpdateLocationGuardButton();
+            StartOrStopAiWatch();
+            UpdateAiWatchLabel();
             tr("after SyncUiFromSettings");
             SetupToolTips();
             tr("after SetupToolTips");
@@ -577,6 +579,7 @@ namespace V2rayNSwitch
                 { _btnRuleMode,"在 rule（规则分流）和 global（全局代理）之间切换运行中的内核模式。\n\n· rule：AI 专用规则按域名命中 —— OpenAI / ChatGPT / Codex / Claude / Gemini / Antigravity 走 proxy，国内域名走 ChinaMax 直连\n· global：所有流量走 proxy，规则不生效\n\n不重启 v2rayN，立刻生效。\n注意：重启 v2rayN 后会回到它自己的默认模式。" },
                 { _chkRulePersist,"勾上后「是哪个状态就持久化哪个状态」：\n· 勾上那一刻的当前模式（rule 或 global）成为持久化目标\n· 之后每 5 秒核验一次内核模式，发现不一致就自动热切回目标\n· 点切换按钮时目标模式同步更新\n· 本程序自己重启后仍然生效（写进设置）\n\n取消勾选就停止自动维护。" },
                 { _btnLocGuard,"位置防泄露：一键收紧 / 还原（文案随当前状态切换）。\n\n收紧时改（只写当前用户，不需要管理员）：\n· Windows 定位权限：总开关 / 桌面程序 / OpenAI.Codex → Deny\n· 系统语言、区域、Culture → en-US / 美国 (GeoId 244)\n· HomeLocation → 美国；保留中文输入法\n\n第一次收紧前会把原值快照存到 settings 同目录，\n还原时按快照写回；没有快照则还原为中文默认。" },
+                { _chkAiWatch,"监控 AI 软件访问国内网站：\n\n每 2 秒读一次内核 /connections，只挑出 AI 进程\n（Codex / Claude / Gemini / Antigravity / ChatGPT）\n连到国内站点（ChinaMax_Domain / GEOIP,CN / .cn 直连）的连接，\n在日志里报警。\n\n不看你自己浏览器 / curl 的请求；\n「国内站点」按内核路由规则的命中结果判定。\n\nTUN 连接没有 process 字段时，用 Windows\nGetExtendedTcpTable 把 源IP:源端口 映射回 PID 再取进程名。" },
             };
 
             foreach (var kv in tips)
@@ -845,6 +848,80 @@ namespace V2rayNSwitch
             _ruleTimer.Stop();
             _ruleTimer.Dispose();
             _ruleTimer = null;
+        }
+
+        // =====================================================================
+        // AI 访问国内监控（只看 AI 进程对国内站点的连接）
+        // =====================================================================
+        System.Windows.Forms.Timer _aiWatchTimer;
+        bool _aiWatchBusy;
+
+        void StartOrStopAiWatch()
+        {
+            if (Core.AiWatchEnabled)
+            {
+                if (_aiWatchTimer == null)
+                {
+                    _aiWatchTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+                    _aiWatchTimer.Tick += async (s, e) =>
+                    {
+                        if (_aiWatchBusy || IsDisposed || Disposing) return;
+                        _aiWatchBusy = true;
+                        try { await PollAiWatchAsync(); }
+                        catch { }
+                        finally { _aiWatchBusy = false; }
+                    };
+                }
+                _aiWatchTimer.Start();
+            }
+            else
+            {
+                StopAiWatchTimer();
+            }
+        }
+
+        void StopAiWatchTimer()
+        {
+            if (_aiWatchTimer == null) return;
+            _aiWatchTimer.Stop();
+            _aiWatchTimer.Dispose();
+            _aiWatchTimer = null;
+        }
+
+        async Task PollAiWatchAsync()
+        {
+            if (!Core.AiWatchEnabled) return;
+            List<AiWatch.Hit> hits = await Task.Run(() => AiWatch.Scan());
+            if (IsDisposed || Disposing) return;
+            if (hits != null && hits.Count > 0)
+            {
+                for (int i = 0; i < hits.Count; i++)
+                {
+                    Log("[" + hits[i].Time + "] ⚠ AI 进程访问国内站点：" + hits[i].Describe(), Skin.Cur.Warning);
+                }
+            }
+            UpdateAiWatchLabel();
+        }
+
+        void UpdateAiWatchLabel()
+        {
+            if (_lblAiWatch == null) return;
+            if (!Core.AiWatchEnabled)
+            {
+                _lblAiWatch.Text = "未开启（勾上后每 2 秒扫一次 /connections，只看 AI 进程对国内站点的访问）";
+                _lblAiWatch.ForeColor = Skin.Cur.TextMuted;
+                return;
+            }
+            if (AiWatch.TotalHits > 0)
+            {
+                _lblAiWatch.Text = "已监控 · 发现 " + AiWatch.TotalHits + " 次国内访问 · 最近 " + AiWatch.LastHitTime;
+                _lblAiWatch.ForeColor = Skin.Cur.Warning;
+            }
+            else
+            {
+                _lblAiWatch.Text = "已监控（每 2 秒扫一次）· 暂未发现 AI 进程访问国内站点";
+                _lblAiWatch.ForeColor = Skin.Cur.Success;
+            }
         }
 
         async Task HeartbeatAsync()
@@ -2813,6 +2890,7 @@ namespace V2rayNSwitch
             try { StopWatch(); } catch { }
             try { StopHeartbeat(); } catch { }
             try { StopRuleEnforceTimer(); } catch { }
+            try { StopAiWatchTimer(); } catch { }
 
             try
             {

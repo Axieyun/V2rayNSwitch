@@ -206,6 +206,9 @@ namespace V2rayNSwitch
         /// <summary>「持久化模式」要维持的目标：rule 或 global（默认 rule）。</summary>
         public static string RuleModePersistTarget = "rule";
 
+        /// <summary>「监控 AI 软件访问国内网站」开关（持久化到 settings.ini 的 ai_watch_enabled，默认关）。</summary>
+        public static bool AiWatchEnabled = false;
+
         /// <summary>
         /// 改完配置后不重启 Clash（默认开）。
         ///
@@ -421,6 +424,8 @@ namespace V2rayNSwitch
                         RuleModePersistent = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "rule_mode_persist_target")
                         RuleModePersistTarget = (v == "global") ? "global" : "rule";
+                    else if (k == "ai_watch_enabled")
+                        AiWatchEnabled = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 }
             }
             catch { }
@@ -450,6 +455,7 @@ namespace V2rayNSwitch
                 sb.AppendLine("auto_fallback_node=" + (AutoFallbackNode ? "1" : "0"));
                 sb.AppendLine("rule_mode_persistent=" + (RuleModePersistent ? "1" : "0"));
                 sb.AppendLine("rule_mode_persist_target=" + (RuleModePersistTarget == "global" ? "global" : "rule"));
+                sb.AppendLine("ai_watch_enabled=" + (AiWatchEnabled ? "1" : "0"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
                 return true;
             }
@@ -3608,6 +3614,7 @@ namespace V2rayNSwitch
                     Console.WriteLine("  startup_check     = " + Core.StartupCheck);
                     Console.WriteLine("  skip_restart      = " + Core.SkipRestart);
                     Console.WriteLine("  rule_mode_persistent = " + Core.RuleModePersistent + " (target=" + Core.RuleModePersistTarget + ")");
+                    Console.WriteLine("  ai_watch_enabled  = " + Core.AiWatchEnabled);
                     Console.WriteLine("  theme             = " + Core.ThemeName);
 
                     if (!string.IsNullOrEmpty(Core.SettingsMigrateWarning))

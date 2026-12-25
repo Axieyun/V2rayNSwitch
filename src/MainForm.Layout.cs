@@ -27,6 +27,8 @@ namespace V2rayNSwitch
         Button _btnCodexCheck;
         Button _btnRuleMode;
         Button _btnLocGuard;
+        CheckBox _chkAiWatch;
+        Label _lblAiWatch;
         FlatButton _btnCodexSetup;
         Label _lblV6;
         Badge _badgeTun, _badgeDns;
@@ -888,6 +890,34 @@ namespace V2rayNSwitch
             _btnRuleMode.ForeColor = Skin.Cur.Info;
             _btnRuleMode.Click += async (s, e) => await ToggleProxyModeAsync();
             sec.Controls.Add(_btnRuleMode);
+
+            // ---- AI 访问国内监控行 ----
+            // 只监控 AI 进程（Codex/Claude/Gemini/Antigravity/ChatGPT）对国内站点
+            // （ChinaMax_Domain / GEOIP,CN / .cn 直连）的访问，不看用户自己的浏览器/curl 请求。
+            int aiY = cxY + 30;
+            sec.Controls.Add(UI.Caption("AI 监控", Metrics.Padding, aiY + 4, 62));
+            _chkAiWatch = UI.Check("监控 AI 软件访问国内网站", Metrics.Padding + 68, aiY, 210);
+            _chkAiWatch.Checked = Core.AiWatchEnabled;
+            _chkAiWatch.CheckedChanged += (s, e) =>
+            {
+                if (_uiSyncing) return;
+                Core.AiWatchEnabled = _chkAiWatch.Checked;
+                Core.SaveSettings();
+                if (Core.AiWatchEnabled)
+                {
+                    AiWatch.ResetStats();
+                    Log("已开启 AI 访问国内监控：每 2 秒扫一次 /connections，只看 AI 进程（Codex/Claude/Gemini/Antigravity/ChatGPT）对国内站点的访问", Skin.Cur.Info);
+                }
+                else
+                {
+                    Log("已关闭 AI 访问国内监控", Skin.Cur.TextMuted);
+                }
+                StartOrStopAiWatch();
+                UpdateAiWatchLabel();
+            };
+            sec.Controls.Add(_chkAiWatch);
+            _lblAiWatch = Hint("未开启", Metrics.Padding + 292, aiY + 4, 520);
+            sec.Controls.Add(_lblAiWatch);
 
             // 操作区高度已由 Metrics.ActionSectionH 统一给，这里不再二次改尺寸。
             // （原来有两行互相覆盖：先设 312 又设 282，纯属历史遗留）

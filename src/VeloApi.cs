@@ -717,13 +717,22 @@ namespace V2rayNSwitch
 
         public class ConnectionEntry
         {
+            public string Id = "";
             public string Host = "";
             public string SniffHost = "";
             public string Network = "";
             public string Rule = "";
+            public string RulePayload = "";
+            public string SourceIP = "";
+            public string SourcePort = "";
+            public string DestinationIP = "";
+            public string RemoteDestination = "";
+            public string Process = "";
+            public string ProcessPath = "";
+            public string ChainsText = "";
         }
 
-        /// <summary>读内核当前活跃连接（GET /connections），用于评估单 IP OpenAI 并发数。</summary>
+        /// <summary>读内核当前活跃连接（GET /connections），用于评估单 IP OpenAI 并发数 / AI 访问国内监控。</summary>
         public static List<ConnectionEntry> GetConnections()
         {
             var list = new List<ConnectionEntry>();
@@ -744,14 +753,28 @@ namespace V2rayNSwitch
                     if (cd == null) continue;
                     var entry = new ConnectionEntry
                     {
+                        Id = V2Config.GetStr(cd, "id", ""),
                         Rule = V2Config.GetStr(cd, "rule", ""),
+                        RulePayload = V2Config.GetStr(cd, "rulePayload", ""),
                     };
+                    object chObj;
+                    if (cd.TryGetValue("chains", out chObj) && chObj != null)
+                    {
+                        var ch = Core.ToStrArray(chObj);
+                        if (ch != null) entry.ChainsText = string.Join(">", ch);
+                    }
                     var meta = V2Config.GetDict(cd, "metadata");
                     if (meta != null)
                     {
                         entry.Host = V2Config.GetStr(meta, "host", "");
                         entry.SniffHost = V2Config.GetStr(meta, "sniffHost", "");
                         entry.Network = V2Config.GetStr(meta, "network", "");
+                        entry.SourceIP = V2Config.GetStr(meta, "sourceIP", "");
+                        entry.SourcePort = V2Config.GetStr(meta, "sourcePort", "");
+                        entry.DestinationIP = V2Config.GetStr(meta, "destinationIP", "");
+                        entry.RemoteDestination = V2Config.GetStr(meta, "remoteDestination", "");
+                        entry.Process = V2Config.GetStr(meta, "process", "");
+                        entry.ProcessPath = V2Config.GetStr(meta, "processPath", "");
                     }
                     list.Add(entry);
                 }

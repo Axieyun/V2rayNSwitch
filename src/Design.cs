@@ -166,7 +166,8 @@ namespace V2rayNSwitch
         public const int StatusSectionH = 190;
         // 292 → 322：v1.1.1 多了一行「Codex 环境」（一键设置 / 指南），
         // 行底 = Padding(14)+6+56+2+22+30+32+32+28+30+30+24 = 306，加下 Padding 14 = 320。
-        public const int ActionSectionH = 322;
+        // 322 → 352：多一行「AI 监控」（监控 AI 软件访问国内网站），行底 +30。
+        public const int ActionSectionH = 352;
         public const int LogSectionMinH = 160;
 
         /// <summary>
