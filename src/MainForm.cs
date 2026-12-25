@@ -45,6 +45,7 @@ namespace V2rayNSwitch
             tr("after InitializeDisplay");
 
             SyncUiFromSettings();
+            UpdateLocationGuardButton();
             tr("after SyncUiFromSettings");
             SetupToolTips();
             tr("after SetupToolTips");
@@ -80,6 +81,9 @@ namespace V2rayNSwitch
             // 必须自己定时刷，否则面板会一直挂着旧状态（尤其出口 IP）。
             StartHeartbeat();
 
+            // 持久化 rule 的专用定时器：独立于窗口可见性（收在托盘也继续管）。
+            StartRuleEnforceTimer();
+
             await CheckForUpdatesAsync();
 
             // ---- 上次体检报告提醒 ----
@@ -103,6 +107,11 @@ namespace V2rayNSwitch
             {
                 RunStartupCheckAsync();   // 故意不 await
             }
+
+            // 持久化 rule：V2rayNSwitch 重新启动后，若用户开过这个选项，
+            // 启动就立刻把内核切回 rule（不等 4 秒心跳的第一拍）。
+            if (Core.RuleModePersistent)
+                await EnforcePersistentRuleAsync();
         }
 
         /// <summary>
@@ -203,6 +212,12 @@ namespace V2rayNSwitch
                 if (summary.DnsOk)
                 {
                     LogOk("DNS   " + summary.DnsText);
+                }
+                else if (summary.DnsUnknown)
+                {
+                    // 探测本身没跑通（网络不通/超时）—— 不是「有泄露」，别误报
+                    LogWarn("DNS   " + summary.DnsText + "（探测超时，未下结论 —— 不是泄露）");
+                    LogStep("      可能原因：当前没开 TUN、探测被限流或域名被拦；可点「实测 DNS 泄露」再测一次");
                 }
                 else
                 {
@@ -514,8 +529,12 @@ namespace V2rayNSwitch
         // =====================================================================
         // 从 settings.ini 还原界面
         // =====================================================================
+        /// <summary>程序内部在回填界面状态 —— 这段时间里复选框的 CheckedChanged 不该当成用户操作</summary>
+        bool _uiSyncing;
+
         void SyncUiFromSettings()
         {
+            _uiSyncing = true;
             try
             {
                 _cmbWebRtc.SelectedIndex = Core.WebRtcModeToIndex(Core.WebRtcSetting);
@@ -523,8 +542,10 @@ namespace V2rayNSwitch
                 _btnHideExit.Text = Core.HideExitIp ? "显示" : "隐藏";
                 if (_chkAutoHeal != null) _chkAutoHeal.Checked = Core.AutoHealEnabled;
                 if (_chkFallback != null) _chkFallback.Checked = Core.AutoFallbackNode;
+                if (_chkRulePersist != null) _chkRulePersist.Checked = Core.RuleModePersistent;
             }
             catch { }
+            finally { _uiSyncing = false; }
         }
 
         void SetupToolTips()
@@ -553,6 +574,9 @@ namespace V2rayNSwitch
                 { _btnElevate, "以管理员身份重启本程序。\n\n改系统时区、网卡设置、WebRTC 策略都需要管理员权限。" },
                 { _btnDnsTest, "打开 ip.net.coffee 的 DNS 泄漏检测页\n（记得点「深度测试」）" },
                 { _btnHideExit,"显示 / 隐藏出口 IP 地址。\n\n隐藏时只把 IP 打码，国家、城市、时区仍然显示 ——\n截图时既保护隐私，又能看出地区识别是否正确。\n\n设置会记住。" },
+                { _btnRuleMode,"在 rule（规则分流）和 global（全局代理）之间切换运行中的内核模式。\n\n· rule：AI 专用规则按域名命中 —— OpenAI / ChatGPT / Codex / Claude / Gemini / Antigravity 走 proxy，国内域名走 ChinaMax 直连\n· global：所有流量走 proxy，规则不生效\n\n不重启 v2rayN，立刻生效。\n注意：重启 v2rayN 后会回到它自己的默认模式。" },
+                { _chkRulePersist,"勾上后「是哪个状态就持久化哪个状态」：\n· 勾上那一刻的当前模式（rule 或 global）成为持久化目标\n· 之后每 5 秒核验一次内核模式，发现不一致就自动热切回目标\n· 点切换按钮时目标模式同步更新\n· 本程序自己重启后仍然生效（写进设置）\n\n取消勾选就停止自动维护。" },
+                { _btnLocGuard,"位置防泄露：一键收紧 / 还原（文案随当前状态切换）。\n\n收紧时改（只写当前用户，不需要管理员）：\n· Windows 定位权限：总开关 / 桌面程序 / OpenAI.Codex → Deny\n· 系统语言、区域、Culture → en-US / 美国 (GeoId 244)\n· HomeLocation → 美国；保留中文输入法\n\n第一次收紧前会把原值快照存到 settings 同目录，\n还原时按快照写回；没有快照则还原为中文默认。" },
             };
 
             foreach (var kv in tips)
@@ -607,7 +631,9 @@ namespace V2rayNSwitch
             _statusReading = true;
             try
             {
-                var s = await Task.Run(() => Core.GetStatus());
+                // 用虚方法（默认就是 Core.GetStatus()）—— 测试子类覆盖它注入假状态，
+                // 否则测试会读真实配置，环境一变得跟假状态不一致就误报「模式结果被心跳清掉」
+                var s = await Task.Run(() => ReadSwitchStatus());
                 if (IsDisposed || Disposing || s == null) return;
 
                 _vExe.Text = ShortenPath(s.ClashExe, 70);
@@ -677,6 +703,7 @@ namespace V2rayNSwitch
                 _vStack.Text = modeText;
                 _vStack.ForeColor = mode == "direct" ? Skin.Cur.Danger
                                  : (string.IsNullOrEmpty(mode) ? Skin.Cur.Warning : Skin.Cur.Success);
+                UpdateRuleButtonText(mode);
 
                 _vTz.Text = s.Timezone + "  " + s.TimezoneOffset;
                 _vLang.Text = (string.IsNullOrEmpty(s.BrowserLang) ? "(跟随系统)" : s.BrowserLang)
@@ -767,6 +794,12 @@ namespace V2rayNSwitch
         /// <summary>上一次成功读到的出口 IP，用来判断「换节点了」</summary>
         string _lastExitKey;
 
+        /// <summary>持久化 rule 巡检节流：上次尝试 PATCH mode=rule 的时间</summary>
+        DateTime _lastRuleEnforce = DateTime.MinValue;
+
+        /// <summary>持久化 rule 巡检失败时，上次打日志的时间（防刷屏）</summary>
+        DateTime _lastRuleEnforceWarn = DateTime.MinValue;
+
         void StartHeartbeat()
         {
             if (_beatTimer != null) return;
@@ -781,6 +814,37 @@ namespace V2rayNSwitch
             _beatTimer.Stop();
             _beatTimer.Dispose();
             _beatTimer = null;
+        }
+
+        /// <summary>
+        /// 持久化 rule 的专用定时器：5 秒一拍，**独立于窗口可见性/最小化**
+        /// （用户要的是「V2rayNSwitch.exe 在运行就保持 rule」，收在托盘也得继续管）。
+        /// 没勾「持久化 rule」时完全空转（只查一个 bool，不发请求）。
+        /// </summary>
+        System.Windows.Forms.Timer _ruleTimer;
+        bool _ruleEnforceBusy;
+
+        void StartRuleEnforceTimer()
+        {
+            if (_ruleTimer != null) return;
+            _ruleTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            _ruleTimer.Tick += async (s, e) =>
+            {
+                if (_ruleEnforceBusy || IsDisposed || Disposing) return;
+                _ruleEnforceBusy = true;
+                try { await EnforcePersistentRuleAsync(); }
+                catch { }
+                finally { _ruleEnforceBusy = false; }
+            };
+            _ruleTimer.Start();
+        }
+
+        void StopRuleEnforceTimer()
+        {
+            if (_ruleTimer == null) return;
+            _ruleTimer.Stop();
+            _ruleTimer.Dispose();
+            _ruleTimer = null;
         }
 
         async Task HeartbeatAsync()
@@ -836,6 +900,10 @@ namespace V2rayNSwitch
                 // 本地配置：每拍都刷（读盘和枚举网卡在线程池里，不卡界面）
                 await RefreshStatusAsync(false);
                 RefreshCodexLabel();
+
+                // 持久化 rule 不在这里做 —— 心跳有「托盘/最小化就停」的限制，
+                // 用户要的是「V2rayNSwitch.exe 在运行就保持 rule」，所以用独立的
+                // 5 秒定时器（StartRuleEnforceTimer）。心跳这拍只管刷状态和出口。
 
                 // 出口 IP：降频到约 12 秒
                 _beatCount++;
@@ -1317,6 +1385,7 @@ namespace V2rayNSwitch
             if (_btnCodexSetup != null) _btnCodexSetup.Enabled = !busy;
             if (_btnCodexUndo != null) _btnCodexUndo.Enabled = !busy && CodexEnv.HasUndoSnapshot();
             if (_btnCodexCheck != null) _btnCodexCheck.Enabled = !busy;
+            if (_btnRuleMode != null) _btnRuleMode.Enabled = !busy;
             _statusLabel.Text = text;
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         }
@@ -1813,6 +1882,7 @@ namespace V2rayNSwitch
             if (_btnClaudeExit != null) _btnClaudeExit.Enabled = !busy;
             if (_btnNodeScan != null) _btnNodeScan.Enabled = !busy;
             if (_btnCodexCheck != null) _btnCodexCheck.Enabled = !busy;
+            if (_btnRuleMode != null) _btnRuleMode.Enabled = !busy;
             if (_btnDiagnose != null) _btnDiagnose.Enabled = !busy;
             if (_btnRefresh != null) _btnRefresh.Enabled = !busy;
             if (_btnElevate != null) _btnElevate.Enabled = !busy;
@@ -1822,6 +1892,157 @@ namespace V2rayNSwitch
             if (_btnCodexUndo != null) _btnCodexUndo.Enabled = !busy && CodexEnv.HasUndoSnapshot();
             if (_statusLabel != null && !string.IsNullOrEmpty(statusText)) _statusLabel.Text = statusText;
             Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
+        }
+
+        /// <summary>
+        /// rule ↔ global 切换按钮：点一次切到另一个模式（内核热切换，不重启 v2rayN）。
+        ///
+        /// rule 模式下 21 条 OpenAI 规则按域名命中（OpenAI/ChatGPT/Codex 走 proxy、
+        /// 国内域名走 ChinaMax 直连）；global 下全部走 proxy、规则不生效。
+        ///
+        /// 只走 PATCH /configs {"mode":...}，不重启 v2rayN、不写配置文件。
+        /// 若勾了「持久化模式」，切换成功后目标模式同步更新为新状态并保存。
+        /// </summary>
+        async Task ToggleProxyModeAsync()
+        {
+            if (_switching || _diagnosing || _codexBusy || NodeScan.Running)
+            {
+                LogWarn("已有切换或检测在运行，请稍后再试。");
+                return;
+            }
+            if (_btnRuleMode != null)
+            {
+                _btnRuleMode.Enabled = false;
+                _btnRuleMode.Text = "切换中…";
+            }
+            try
+            {
+                string cur = await Task.Run(() => GetCurrentProxyMode());
+                string target = string.Equals(cur, "rule", StringComparison.OrdinalIgnoreCase) ? "global" : "rule";
+
+                string err = "";
+                bool ok = await Task.Run(() =>
+                {
+                    string e;
+                    bool r = VeloApi.SetMode(target, out e);
+                    err = e ?? "";
+                    return r;
+                });
+                if (ok)
+                {
+                    if (target == "rule")
+                        LogOk("已热切换到 rule（规则分流）模式 —— OpenAI/ChatGPT/Codex 按 21 条规则走 proxy，国内域名走 ChinaMax 直连");
+                    else
+                        LogOk("已热切换到 global（全局代理）模式 —— 所有流量走 proxy，规则不生效（含 OpenAI 分流）");
+                    Log("  只对当前运行态生效：重启 v2rayN 后会回到它自己的默认模式", Skin.Cur.TextMuted);
+
+                    if (Core.RuleModePersistent)
+                    {
+                        Core.RuleModePersistTarget = target;
+                        Core.SaveSettings();
+                        Log("  持久化模式目标已同步 → " + target, Skin.Cur.TextMuted);
+                    }
+                    RefreshStatus();
+                }
+                else
+                {
+                    LogErr("切换到 " + target + " 模式失败：" + err);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogErr("切换模式异常：" + ex.Message);
+            }
+            finally
+            {
+                if (!IsDisposed && !Disposing && _btnRuleMode != null)
+                {
+                    // 下一拍刷新会按实际模式重写文字；这里先给个稳妥的
+                    _btnRuleMode.Text = "切到 rule 模式";
+                    _btnRuleMode.Enabled = !_switching && !_diagnosing && !_codexBusy;
+                }
+            }
+        }
+
+        /// <summary>读当前运行模式（rule / global / direct / ""）</summary>
+        string GetCurrentProxyMode()
+        {
+            try
+            {
+                var cfg = VeloApi.GetConfigs();
+                return cfg == null ? "" : (cfg.Mode ?? "").Trim().ToLowerInvariant();
+            }
+            catch { return ""; }
+        }
+
+        /// <summary>按当前运行模式刷新切换按钮的文字（rule ↔ global）</summary>
+        void UpdateRuleButtonText(string mode)
+        {
+            if (_btnRuleMode == null) return;
+            var m = (mode ?? "").Trim().ToLowerInvariant();
+            var text = m == "rule" ? "切到 global 模式" : "切到 rule 模式";
+            if (!string.Equals(_btnRuleMode.Text, text, StringComparison.Ordinal))
+                _btnRuleMode.Text = text;
+            // 持久化目标不同步时给个提示色：勾了持久化但目标是另一个，说明还没对齐
+            if (Core.RuleModePersistent && m.Length > 0 && m != "direct")
+            {
+                var want = Core.RuleModePersistTarget == "global" ? "global" : "rule";
+                _btnRuleMode.ForeColor = m == want ? Skin.Cur.Info : Skin.Cur.Warning;
+            }
+            else
+            {
+                _btnRuleMode.ForeColor = Skin.Cur.Info;
+            }
+        }
+
+        /// <summary>
+        /// 持久化模式的强制核验（独立 5 秒定时器调用，窗口收托盘也照跑）。
+        ///
+        /// 只有用户勾了「持久化模式」（Core.RuleModePersistent）才动手：
+        ///   · 读运行中内核的 /configs → mode
+        ///   · 已经等于目标（Core.RuleModePersistTarget：rule 或 global）→ 什么都不做
+        ///   · 不等于目标 → PATCH /configs {"mode":目标} 热切回，写日志
+        ///   · 内核没起来 / 接口不通 → 静默跳过（下一拍再试，失败日志 60 秒最多一次）
+        ///
+        /// 节流 5 秒，不会和用户刚点的切换按钮打架；切换/体检/回滚期间直接跳过。
+        /// </summary>
+        async Task EnforcePersistentRuleAsync()
+        {
+            if (!Core.RuleModePersistent) return;
+            if (_switching || _diagnosing || _codexBusy || NodeScan.Running) return;
+            if ((DateTime.Now - _lastRuleEnforce).TotalSeconds < 5) return;
+            _lastRuleEnforce = DateTime.Now;
+
+            try
+            {
+                string want = Core.RuleModePersistTarget == "global" ? "global" : "rule";
+                var cfg = await Task.Run(() => VeloApi.GetConfigs());
+                if (cfg == null) return;
+                string mode = (cfg.Mode ?? "").Trim().ToLowerInvariant();
+                if (mode.Length == 0 || mode == want) return;
+
+                string err = "";
+                bool ok = await Task.Run(() =>
+                {
+                    string e;
+                    bool r = VeloApi.SetMode(want, out e);
+                    err = e ?? "";
+                    return r;
+                });
+                if (IsDisposed || Disposing) return;
+                if (ok)
+                {
+                    Log("[" + DateTime.Now.ToString("HH:mm:ss") + "] 持久化模式：检测到内核模式为 " + mode
+                        + " → 已自动切回 " + want, Skin.Cur.Warning);
+                    RefreshStatus();
+                }
+                else if ((DateTime.Now - _lastRuleEnforceWarn).TotalSeconds >= 60)
+                {
+                    _lastRuleEnforceWarn = DateTime.Now;
+                    LogWarn("持久化模式：切回 " + want + " 失败（" + err + "），下一拍重试");
+                }
+            }
+            catch { }
         }
 
         async Task RunIpRiskAsync()
@@ -2435,6 +2656,56 @@ namespace V2rayNSwitch
         }
 
         // =====================================================================
+        // 位置防泄露（一键收紧 / 还原）
+        // =====================================================================
+        void UpdateLocationGuardButton()
+        {
+            if (_btnLocGuard == null) return;
+            try
+            {
+                var st = LocationGuard.Inspect();
+                _btnLocGuard.Text = st.Tightened ? "位置防泄露：一键还原" : "位置防泄露：一键收紧";
+            }
+            catch { }
+        }
+
+        async Task RunLocationGuardAsync()
+        {
+            LocationGuard.State st;
+            try { st = LocationGuard.Inspect(); }
+            catch (Exception ex) { LogErr("位置防泄露检查失败: " + ex.Message); return; }
+
+            bool restore = st.Tightened;
+            string msg = restore
+                ? "确定要还原位置防泄露设置吗？\n\n会把收紧前的原值写回（有快照按快照；没有快照恢复为中文默认：\nzh-CN / 中国 / 定位权限 Allow）。"
+                : "确定要一键收紧位置防泄露设置吗？\n\n只改当前用户（HKCU，不需要管理员）：\n· Windows 定位权限：总开关 / 桌面程序 / OpenAI.Codex → Deny\n· 系统语言/区域/Culture → en-US / 美国 (GeoId 244)\n· HomeLocation → 美国；保留中文输入法";
+            if (MessageBox.Show(msg, "位置防泄露", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            Log("", Skin.Cur.TextMuted);
+            Log("=== 位置防泄露：" + (restore ? "一键还原" : "一键收紧") + " ===", Skin.Cur.Info);
+            if (_btnLocGuard != null) _btnLocGuard.Enabled = false;
+            try
+            {
+                bool ok = await Task.Run(() => restore
+                    ? LocationGuard.Restore(m => Log(m))
+                    : LocationGuard.Tighten(m => Log(m)));
+                if (IsDisposed || Disposing) return;
+                if (ok) LogOk(restore ? "位置防泄露已还原" : "位置防泄露已收紧");
+                else LogErr("位置防泄露未完成（详见上方日志）");
+            }
+            catch (Exception ex)
+            {
+                LogErr("位置防泄露失败: " + ex.Message);
+            }
+            finally
+            {
+                if (!IsDisposed && _btnLocGuard != null) _btnLocGuard.Enabled = true;
+                UpdateLocationGuardButton();
+            }
+        }
+
+        // =====================================================================
         // 杂项
         // =====================================================================
         void OpenConfigDir()
@@ -2541,6 +2812,7 @@ namespace V2rayNSwitch
         {
             try { StopWatch(); } catch { }
             try { StopHeartbeat(); } catch { }
+            try { StopRuleEnforceTimer(); } catch { }
 
             try
             {

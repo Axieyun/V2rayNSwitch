@@ -48,6 +48,8 @@ namespace V2rayNSwitch
         public class Summary
         {
             public bool DnsOk;
+            /// <summary>DNS 探测根本没拿到结果（网络不通/超时）—— 不等于有泄露，不能下结论</summary>
+            public bool DnsUnknown;
             public string DnsText = "";
             public int ResolverCount;
             public int ChinaResolverCount;
@@ -70,7 +72,7 @@ namespace V2rayNSwitch
             /// <summary>一句话结论（给状态栏用）</summary>
             public string Verdict()
             {
-                if (!DnsOk) return "DNS 有泄露";
+                if (!DnsOk) return DnsUnknown ? "DNS 检测失败（未下结论）" : "DNS 有泄露";
                 if (RiskLevel == "极高" || RiskLevel == "高") return "IP 风险偏高";
                 if (Cross != null && Cross.Conflict) return "两源结论不一致，需人工确认";
                 return "链路正常";
@@ -123,6 +125,7 @@ namespace V2rayNSwitch
                 if (dnsResult == null)
                 {
                     s.DnsOk = false;
+                    s.DnsUnknown = true;
                     s.DnsText = "检测失败（网络不通）";
                 }
                 else if (dnsResult.Resolvers.Count == 0)

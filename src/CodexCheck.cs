@@ -18,8 +18,8 @@ namespace V2rayNSwitch
     ///   4. TLS 指纹像浏览器（guiNConfig + velo-nodes.conf 全节点覆盖率）
     ///   5. DNS 必须走代理（DoH 分路配置 + 内核 DNS 查询 + 真实 DNS 泄露检测）
     ///   6. 禁用 IPv6（配置 + 内核运行时 + 公网 IPv6 实测不可达）
-    ///   7. ChatGPT / Codex 单独分流（21 条规则 + api.openai.com / chatgpt.com / openai.com / Arkose 实测）
-    ///   8. 不混入智能分流（在线路由表前 21 条置顶 + 非 direct 模式）
+    ///   7. AI 单独分流（OpenAI/Claude/Gemini/Antigravity 规则 + api.openai.com / chatgpt.com / openai.com / Arkose 实测）
+    ///   8. 不混入智能分流（在线路由表 AI 规则置顶 + 非 direct 模式）
     ///   9. 保持连接复用（Mux 并发 ≥ 1 + 内核持续运行）
     ///  10. 控制并发请求（读 GET /connections 实时统计 OpenAI 活跃连接 ≤ 30）
     ///  11. 网络路径短且干净（亚洲最优 / 北美次优 / 绕欧警告 + api.openai.com 实测 RTT + 推荐节点）
@@ -277,7 +277,7 @@ namespace V2rayNSwitch
             // ---- 项 6：禁用 IPv6 ----
             rep.Items.Add(EvaluateItem6(gui, rt, liveCfg, pubV6));
 
-            // ---- 项 7：ChatGPT / Codex 单独分流（21 条 + 端点实测）----
+            // ---- 项 7：AI 单独分流（OpenAI/Claude/Gemini/Antigravity 规则 + 端点实测）----
             rep.Items.Add(EvaluateItem7(gui, rt, coreAlive, liveRules, epApi, epChat, epOpenAi, epArkose));
 
             // ---- 项 8：不混入智能分流（优先级最高 + 路由模式）----
@@ -516,8 +516,8 @@ namespace V2rayNSwitch
             EndpointProbe openAi, EndpointProbe arkose)
         {
             var it = new Item { Number = 7, Title = "ChatGPT / Codex 单独分流" };
-            bool rulesOk = gui.OpenAiRules && (!rt.BinExists || rt.Rule)
-                && (!coreAlive || CodexEnv.LiveRulesHaveOpenAiAtTop(liveRules));
+            bool rulesOk = gui.AiRuleOk && (!rt.BinExists || rt.Rule)
+                && (!coreAlive || CodexEnv.LiveRulesHaveAiAtTop(liveRules));
 
             var epSummary = string.Format("api.openai.com={0} · chatgpt.com={1} · openai.com={2} · arkose={3}",
                 FormatEp(api), FormatEp(chat), FormatEp(openAi), FormatEp(arkose));
@@ -534,7 +534,7 @@ namespace V2rayNSwitch
             if (!rulesOk)
             {
                 it.Status = Grade.Warn;
-                it.Summary = "3 端点可达，但 21 条 OpenAI 专用规则未完整置顶";
+                it.Summary = "3 端点可达，但 AI 专用规则（OpenAI/Claude/Gemini/Antigravity）未完整置顶";
                 it.Detail = epSummary + " —— 点「Codex 环境」热更新路由表";
                 return it;
             }
@@ -547,7 +547,7 @@ namespace V2rayNSwitch
             }
 
             it.Status = Grade.Pass;
-            it.Summary = "21 条规则已生效 · 全部 4 个核心/验证端点连通";
+            it.Summary = CodexEnv.AiRules.Length + " 条 AI 规则已生效（OpenAI/Claude/Gemini/Antigravity） · 全部 4 个核心/验证端点连通";
             it.Detail = epSummary;
             return it;
         }
@@ -560,19 +560,19 @@ namespace V2rayNSwitch
             if (string.Equals(mode, "direct", StringComparison.OrdinalIgnoreCase))
             {
                 it.Status = Grade.Fail;
-                it.Summary = "当前运行模式为 direct（所有 OpenAI 规则被绕过直连！）";
+                it.Summary = "当前运行模式为 direct（所有 AI 规则被绕过直连！）";
                 it.Detail = "点「Codex 环境」自动热切回 rule 模式";
                 return it;
             }
 
             bool topOk = coreAlive
-                ? CodexEnv.LiveRulesHaveOpenAiAtTop(liveRules)
-                : (gui.OpenAiRules && (!rt.BinExists || rt.Rule));
+                ? CodexEnv.LiveRulesHaveAiAtTop(liveRules)
+                : (gui.AiRuleOk && (!rt.BinExists || rt.Rule));
 
             if (topOk)
             {
                 it.Status = Grade.Pass;
-                it.Summary = "21 条 OpenAI 规则位于路由表最前（mode=" + (string.IsNullOrEmpty(mode) ? "未知" : mode) + "）";
+                it.Summary = CodexEnv.AiRules.Length + " 条 AI 规则位于路由表最前（mode=" + (string.IsNullOrEmpty(mode) ? "未知" : mode) + "）";
                 it.Detail = string.Equals(mode, "global", StringComparison.OrdinalIgnoreCase)
                     ? "global 模式全部走当前选定出口，不会把 ChatGPT 分裂到不同出口"
                     : "优先级高于 ChinaMax / GEOIP,CN 等通用规则";
@@ -580,8 +580,8 @@ namespace V2rayNSwitch
             else
             {
                 it.Status = Grade.Fail;
-                it.Summary = "OpenAI 规则不在路由表最前，可能被通用规则抢走";
-                it.Detail = "点「Codex 环境」热置顶 21 条规则（不重启 v2rayN）";
+                it.Summary = "AI 专用规则不在路由表最前，可能被通用规则抢走";
+                it.Detail = "点「Codex 环境」热置顶 AI 专用规则（不重启 v2rayN）";
             }
             return it;
         }

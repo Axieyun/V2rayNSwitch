@@ -190,6 +190,23 @@ namespace V2rayNSwitch
         public static bool AutoFallbackNode = true;
 
         /// <summary>
+        /// 「持久化 rule」（默认关）。
+        ///
+        /// 用户勾选后：只要本程序在运行，就不断核验内核运行模式；
+        /// 一旦发现和要持久化的目标模式不一致，立即用 PATCH /configs 热切回目标模式。
+        ///
+        /// 目标模式存在 RuleModePersistTarget 里（"rule" 或 "global"）—— 用户点
+        /// 切换按钮切到哪个状态、勾选框时就持久化哪个状态；之后点按钮也会同步更新目标。
+        ///
+        /// 持久化到 settings.ini（rule_mode_persistent + rule_mode_persist_target），
+        /// 所以 V2rayNSwitch.exe 自己重启后仍然生效。只有用户取消勾选才会停止。
+        /// </summary>
+        public static bool RuleModePersistent = false;
+
+        /// <summary>「持久化模式」要维持的目标：rule 或 global（默认 rule）。</summary>
+        public static string RuleModePersistTarget = "rule";
+
+        /// <summary>
         /// 改完配置后不重启 Clash（默认开）。
         ///
         /// ## 为什么默认改成 true
@@ -400,6 +417,10 @@ namespace V2rayNSwitch
                         AutoRestartCore = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "auto_fallback_node")
                         AutoFallbackNode = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "rule_mode_persistent")
+                        RuleModePersistent = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "rule_mode_persist_target")
+                        RuleModePersistTarget = (v == "global") ? "global" : "rule";
                 }
             }
             catch { }
@@ -427,6 +448,8 @@ namespace V2rayNSwitch
                 sb.AppendLine("skip_restart=" + (SkipRestart ? "1" : "0"));
                 sb.AppendLine("auto_restart_core=" + (AutoRestartCore ? "1" : "0"));
                 sb.AppendLine("auto_fallback_node=" + (AutoFallbackNode ? "1" : "0"));
+                sb.AppendLine("rule_mode_persistent=" + (RuleModePersistent ? "1" : "0"));
+                sb.AppendLine("rule_mode_persist_target=" + (RuleModePersistTarget == "global" ? "global" : "rule"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
                 return true;
             }
@@ -1071,6 +1094,15 @@ namespace V2rayNSwitch
             args.Append("--connect-timeout ").Append(Math.Max(1, timeoutMs / 1000)).Append(' ');
             if (forceV6) args.Append("-6 ");
             if (Util.IsLoopbackUrl(url)) args.Append("--noproxy * ");
+            else
+            {
+                // 走系统代理（WinINET）：curl 默认**不读**注册表的 ProxyEnable/ProxyServer。
+                // TUN 关着、只有系统代理开着时，curl 直连会走本地 ISP（出口变中国大陆、
+                // DNS 探测 46 秒超时），误报「DNS 泄露」。这里显式把系统代理交给 curl。
+                var sysProxy = TryGetSystemProxy();
+                if (!string.IsNullOrEmpty(sysProxy))
+                    args.Append("--proxy ").Append(Util.QuoteArgument(sysProxy)).Append(' ');
+            }
             if (!string.IsNullOrEmpty(userAgent))
                 args.Append("-A ").Append(Util.QuoteArgument(userAgent.Replace("\"", "'"))).Append(' ');
             args.Append(Util.QuoteArgument(url));
@@ -1092,6 +1124,31 @@ namespace V2rayNSwitch
                 throw new WebException("请求失败（curl 无输出）: " + url);
 
             return output;
+        }
+
+        /// <summary>
+        /// 读 Windows 系统代理（WinINET）：开着返回 "http://host:port"，否则 ""。
+        /// curl.exe 不读注册表，所以 HttpGet 要显式把 --proxy 传给 curl。
+        /// </summary>
+        public static string TryGetSystemProxy()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (key == null) return "";
+                    var pe = key.GetValue("ProxyEnable");
+                    if (pe == null || ToIntSafe(pe) == 0) return "";
+                    var ps = (key.GetValue("ProxyServer") as string) ?? "";
+                    if (string.IsNullOrWhiteSpace(ps)) return "";
+                    ps = ps.Trim();
+                    if (ps.IndexOf("://", StringComparison.Ordinal) < 0)
+                        ps = "http://" + ps;
+                    return ps;
+                }
+            }
+            catch { return ""; }
         }
 
         // 注册表值可能是 string / int / long / byte[]，Convert 遇到不认识的就抛
@@ -3550,6 +3607,7 @@ namespace V2rayNSwitch
                     Console.WriteLine("  auto_heal         = " + Core.AutoHealEnabled);
                     Console.WriteLine("  startup_check     = " + Core.StartupCheck);
                     Console.WriteLine("  skip_restart      = " + Core.SkipRestart);
+                    Console.WriteLine("  rule_mode_persistent = " + Core.RuleModePersistent + " (target=" + Core.RuleModePersistTarget + ")");
                     Console.WriteLine("  theme             = " + Core.ThemeName);
 
                     if (!string.IsNullOrEmpty(Core.SettingsMigrateWarning))

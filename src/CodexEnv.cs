@@ -19,8 +19,8 @@ namespace V2rayNSwitch
     ///   4. TLS 指纹像浏览器        → DefFingerprint = "chrome" + 热补丁 velo-nodes.conf
     ///   5. DNS 必须走代理（DoH）  → SplitDnsEnabled = true + [DNS Server]/[DNS Rule] + 泄露实测
     ///   6. 禁用 IPv6              → Tun/Clash 禁 IPv6 + [General] enable-ipv6=false + [Tun] ipv6=block + 物理网卡 IPv6
-    ///   7. ChatGPT/Codex 单独分流 → 21 条 OpenAI 域名规则热替换 + 3 端点连通实测
-    ///   8. 不混入智能分流          → 21 条规则置顶（高于 ChinaMax/GEOIP）+ 避免 direct 模式
+    ///   7. AI 单独分流 → OpenAI/Claude/Gemini/Antigravity 专用域名规则热替换 + 端点连通实测
+    ///   8. 不混入智能分流          → AI 专用规则置顶（高于 ChinaMax/GEOIP）+ 避免 direct 模式
     ///   9. 保持连接复用            → Mux 并发 ≥ 1 + 全程不重启 v2rayN 不断长连接
     ///  10. 控制并发请求            → CodexCheck 实时读 GET /connections 监控 OpenAI 活跃连接 ≤ 30
     ///  11. 网络路径短且干净        → CodexCheck 亚洲/北美/绕欧路径评级 + api.openai.com 实测 RTT + 推荐节点
@@ -126,6 +126,130 @@ namespace V2rayNSwitch
             "DOMAIN-SUFFIX,browser-intake-datadoghq.com,proxy",
         };
 
+        /// <summary>
+        /// Claude / Anthropic 专用分流规则（来自 Clash 规则，目标组 Claude 已适配成本项目的 proxy）。
+        /// IP-CIDR 用 no-resolve 避免触发 DNS 解析泄露。
+        /// </summary>
+        public static readonly string[] ClaudeRules = new string[]
+        {
+            "DOMAIN-SUFFIX,claude.ai,proxy",
+            "DOMAIN-SUFFIX,anthropic.com,proxy",
+            "DOMAIN-SUFFIX,claude.com,proxy",
+            "DOMAIN-SUFFIX,claudeusercontent.com,proxy",
+            "DOMAIN-SUFFIX,claude.app,proxy",
+            "DOMAIN-SUFFIX,claudemcpcontent.com,proxy",
+            "DOMAIN-SUFFIX,clau.de,proxy",
+            "DOMAIN-SUFFIX,intercom.io,proxy",
+            "DOMAIN-SUFFIX,intercomcdn.com,proxy",
+            "DOMAIN-SUFFIX,intercomassets.com,proxy",
+            "DOMAIN-SUFFIX,intercom-messenger.com,proxy",
+            "DOMAIN-SUFFIX,us5.datadoghq.com,proxy",
+            "DOMAIN-SUFFIX,browser-intake-us5-datadoghq.com,proxy",
+            "DOMAIN-SUFFIX,r.stripe.com,proxy",
+            "DOMAIN-SUFFIX,us.sentry.io,proxy",
+            "DOMAIN-SUFFIX,siftscience.com,proxy",
+            "DOMAIN-SUFFIX,fcmtoken.googleapis.com,proxy",
+            "DOMAIN-SUFFIX,claudemcpclient.com,proxy",
+            "DOMAIN-SUFFIX,servd-anthropic-website.b-cdn.net,proxy",
+            "DOMAIN-SUFFIX,anthropic.auth0.com,proxy",
+            "DOMAIN-SUFFIX,anthropic-com.ghost.io,proxy",
+            "DOMAIN-SUFFIX,anthropic.com.cdn.cloudflare.net,proxy",
+            "DOMAIN-SUFFIX,claude.dev,proxy",
+            "DOMAIN-SUFFIX,claude.site,proxy",
+            "DOMAIN-SUFFIX,claudeacademy.com,proxy",
+            "DOMAIN-SUFFIX,claude.new,proxy",
+            "DOMAIN-SUFFIX,ant.dev,proxy",
+            "DOMAIN-SUFFIX,anthropic.team,proxy",
+            "DOMAIN-SUFFIX,antspace.dev,proxy",
+            "DOMAIN-SUFFIX,chatbotclaude.com,proxy",
+            "DOMAIN-SUFFIX,claudepages.dev,proxy",
+            "DOMAIN-SUFFIX,claudestudio.com,proxy",
+            "DOMAIN-SUFFIX,hcaptcha.com,proxy",
+            "DOMAIN-SUFFIX,challenges.cloudflare.com,proxy",
+            "DOMAIN-SUFFIX,withpersona.com,proxy",
+            "DOMAIN-SUFFIX,yoti.com,proxy",
+            "DOMAIN-SUFFIX,statsigapi.net,proxy",
+            "DOMAIN-SUFFIX,usefathom.com,proxy",
+            "IP-CIDR,34.8.0.0/16,proxy,no-resolve",
+            "IP-CIDR,160.79.104.0/21,proxy,no-resolve",
+            "IP-CIDR,153.61.208.0/20,proxy,no-resolve",
+            "IP-CIDR,153.61.224.0/22,proxy,no-resolve",
+        };
+
+        /// <summary>
+        /// Gemini / Google AI Studio / Gemini Code Assist 专用域名。
+        /// 来源：v2fly/domain-list-community 的 google-deepmind 清单（Gemini 段）。
+        /// </summary>
+        public static readonly string[] GeminiRules = new string[]
+        {
+            "DOMAIN-SUFFIX,deepmind.com,proxy",
+            "DOMAIN-SUFFIX,deepmind.google,proxy",
+            "DOMAIN-SUFFIX,gemma.ai,proxy",
+            "DOMAIN-SUFFIX,ai.dev,proxy",
+            "DOMAIN-SUFFIX,ai.google.dev,proxy",
+            "DOMAIN-SUFFIX,ai.studio,proxy",
+            "DOMAIN-SUFFIX,aistudio.google.com,proxy",
+            "DOMAIN-SUFFIX,generativeai.google,proxy",
+            "DOMAIN-SUFFIX,makersuite.google.com,proxy",
+            "DOMAIN,alkalicore-pa.clients.google.com,proxy",
+            "DOMAIN,alkalicore-pa.clients6.google.com,proxy",
+            "DOMAIN,alkalimakersuite-pa.clients.google.com,proxy",
+            "DOMAIN,alkalimakersuite-pa.clients6.google.com,proxy",
+            "DOMAIN,alkalimakersuiteapplets.pa.clients.google.com,proxy",
+            "DOMAIN,alkalimakersuiteapplets.pa.clients6.google.com,proxy",
+            "DOMAIN,webchannel-alkalimakersuite-pa.clients.google.com,proxy",
+            "DOMAIN,webchannel-alkalimakersuite-pa.clients6.google.com,proxy",
+            "DOMAIN-SUFFIX,bard.google.com,proxy",
+            "DOMAIN-SUFFIX,gemini.google,proxy",
+            "DOMAIN-SUFFIX,gemini.google.com,proxy",
+            "DOMAIN-SUFFIX,gemini.gstatic.com,proxy",
+            "DOMAIN,geller-pa.googleapis.com,proxy",
+            "DOMAIN,geminiweb-pa.clients.google.com,proxy",
+            "DOMAIN,geminiweb-pa.clients6.google.com,proxy",
+            "DOMAIN,generativelanguage.googleapis.com,proxy",
+            "DOMAIN,proactivebackend-pa.googleapis.com,proxy",
+            "DOMAIN,robinfrontend-pa.googleapis.com,proxy",
+            "DOMAIN,appsgenaiserver-pa.clients.google.com,proxy",
+            "DOMAIN,appsgenaiserver-pa.clients6.google.com,proxy",
+            "DOMAIN,appsgenaiserver-pa.googleapis.com,proxy",
+            "DOMAIN-SUFFIX,g.ai,proxy",
+            "DOMAIN,cloudaicompanion.googleapis.com,proxy",
+            "DOMAIN,cloudcode-pa.googleapis.com,proxy",
+            "DOMAIN,daily-cloudcode-pa.googleapis.com,proxy",
+            "DOMAIN,aicode.clients.google.com,proxy",
+            "DOMAIN,aicode.clients6.google.com,proxy",
+            "DOMAIN,aicode.googleapis.com,proxy",
+            "DOMAIN,aida.googleapis.com,proxy",
+        };
+
+        /// <summary>
+        /// Google Antigravity 专用域名（来源：v2fly google-deepmind 的 Antigravity 段
+        /// + antigravity-proxy 项目的 PAC 专线域名名单，补充了 Cloud Run 的 run.app）。
+        /// </summary>
+        public static readonly string[] AntigravityRules = new string[]
+        {
+            "DOMAIN-SUFFIX,antigravity-unleash.goog,proxy",
+            "DOMAIN-SUFFIX,antigravity.google,proxy",
+            "DOMAIN-SUFFIX,antigravity.google.com,proxy",
+            "DOMAIN,antigravity-pa.googleapis.com,proxy",
+            "DOMAIN,antigravity.googleapis.com,proxy",
+            "DOMAIN,antigravity.static.usercontent.goog,proxy",
+            "DOMAIN-SUFFIX,run.app,proxy",
+        };
+
+        /// <summary>全部 AI 专用分流规则（置顶顺序：OpenAI → Claude → Gemini → Antigravity）</summary>
+        public static readonly string[] AiRules = BuildAiRules();
+
+        static string[] BuildAiRules()
+        {
+            var all = new List<string>();
+            all.AddRange(OpenAiRules);
+            all.AddRange(ClaudeRules);
+            all.AddRange(GeminiRules);
+            all.AddRange(AntigravityRules);
+            return all.ToArray();
+        }
+
         /// <summary>幂等判断用的标记（保留兼容）</summary>
         public const string RuleMarker = "DOMAIN-SUFFIX,openai.com,proxy";
 
@@ -140,7 +264,7 @@ namespace V2rayNSwitch
             public bool Fingerprint;   // DefFingerprint = chrome
             public bool BlockQuic;     // VeloBlockQuic = auto/on/block
             public string QuicMode = "";
-            public bool OpenAiRules;   // VeloRoutingRules 顶部完整放入 OpenAI 规则
+            public bool AiRuleOk;      // VeloRoutingRules 顶部完整放入 AI 专用规则（OpenAI/Claude/Gemini/Antigravity）
             public bool SplitDns;      // VeloDNSItem.SplitDnsEnabled = true 且 ForeignServers 非空
             public bool DnsServersSafe = true; // VeloDNSItem.Servers 不能写 DoH URL（否则内核起不来）
             public bool TunOn;         // TunModeItem.EnableTun = true
@@ -153,7 +277,7 @@ namespace V2rayNSwitch
                 {
                     return !ReadFailed && Fingerprint && BlockQuic
                         && string.Equals(QuicMode, RecommendedQuicMode, StringComparison.OrdinalIgnoreCase)
-                        && OpenAiRules && SplitDns && DnsServersSafe && TunOn && Ipv6Off
+                        && AiRuleOk && SplitDns && DnsServersSafe && TunOn && Ipv6Off
                         && MuxConcurrency >= 1;
                 }
             }
@@ -162,7 +286,7 @@ namespace V2rayNSwitch
             {
                 get
                 {
-                    return !ReadFailed && (Fingerprint || BlockQuic || OpenAiRules || SplitDns
+                    return !ReadFailed && (Fingerprint || BlockQuic || AiRuleOk || SplitDns
                         || TunOn || Ipv6Off || MuxConcurrency >= 1);
                 }
             }
@@ -173,7 +297,7 @@ namespace V2rayNSwitch
                 {
                     return !ReadFailed && Fingerprint && BlockQuic
                         && !string.Equals(QuicMode, RecommendedQuicMode, StringComparison.OrdinalIgnoreCase)
-                        && OpenAiRules && SplitDns && DnsServersSafe && TunOn && Ipv6Off
+                        && AiRuleOk && SplitDns && DnsServersSafe && TunOn && Ipv6Off
                         && MuxConcurrency >= 1;
                 }
             }
@@ -194,7 +318,7 @@ namespace V2rayNSwitch
                 else
                     sb.Append("[ ] QUIC 未配置");
                 sb.Append("   ");
-                sb.Append(OpenAiRules ? "[✓] OpenAI分流" : "[ ] OpenAI分流");
+                sb.Append(AiRuleOk ? "[✓] AI分流" : "[ ] AI分流");
                 sb.Append("   ");
                 sb.Append(SplitDns ? "[✓] 分路DNS" : "[ ] 分路DNS");
                 if (!DnsServersSafe) sb.Append(" [!] 基础DNS含DoH");
@@ -239,13 +363,13 @@ namespace V2rayNSwitch
             return false;
         }
 
-        /// <summary>校验正在运行的 velocore 路由表（GET /rules）是否将 21 条 OpenAI 规则放在最前面。</summary>
-        public static bool LiveRulesHaveOpenAiAtTop(List<VeloApi.RuleEntry> rules)
+        /// <summary>校验正在运行的 velocore 路由表（GET /rules）是否把 AI 专用规则（OpenAI/Claude/Gemini/Antigravity）放在最前面。</summary>
+        public static bool LiveRulesHaveAiAtTop(List<VeloApi.RuleEntry> rules)
         {
-            if (rules == null || rules.Count < OpenAiRules.Length) return false;
-            for (int i = 0; i < OpenAiRules.Length; i++)
+            if (rules == null || rules.Count < AiRules.Length) return false;
+            for (int i = 0; i < AiRules.Length; i++)
             {
-                var parts = OpenAiRules[i].Split(',');
+                var parts = AiRules[i].Split(',');
                 if (parts.Length < 3) continue;
                 var e = rules[i];
                 if (e == null) return false;
@@ -316,7 +440,7 @@ namespace V2rayNSwitch
                 s.QuicMode = q;
                 s.BlockQuic = IsSupportedQuicMode(q);
                 var rules = V2Config.GetStr(basic, "VeloRoutingRules", "");
-                s.OpenAiRules = HasOpenAiRulesAtTop(rules);
+                s.AiRuleOk = HasAiRulesAtTop(rules);
             }
 
             var dns = V2Config.GetDict(g.Raw, "VeloDNSItem");
@@ -359,8 +483,8 @@ namespace V2rayNSwitch
                 || string.Equals(value, "block", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>要求 OpenAI 规则完整且连续地位于自定义规则最前面（忽略前导空行和 # 注释）。</summary>
-        static bool HasOpenAiRulesAtTop(string rules)
+        /// <summary>要求 AI 专用规则（OpenAI/Claude/Gemini/Antigravity）完整且连续地位于自定义规则最前面（忽略前导空行和 # 注释）。</summary>
+        static bool HasAiRulesAtTop(string rules)
         {
             if (string.IsNullOrEmpty(rules)) return false;
             var lines = rules.Replace("\r", "").Split('\n');
@@ -377,22 +501,22 @@ namespace V2rayNSwitch
             }
             if (first >= lines.Length) return false;
 
-            for (int i = 0; i < OpenAiRules.Length; i++)
+            for (int i = 0; i < AiRules.Length; i++)
             {
                 int at = first + i;
                 if (at >= lines.Length) return false;
-                if (!string.Equals(lines[at].Trim(), OpenAiRules[i], StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(lines[at].Trim(), AiRules[i], StringComparison.OrdinalIgnoreCase))
                     return false;
             }
             return true;
         }
 
-        static string PutOpenAiRulesFirst(string rules)
+        static string PutAiRulesFirst(string rules)
         {
-            var known = new HashSet<string>(OpenAiRules, StringComparer.OrdinalIgnoreCase);
+            var known = new HashSet<string>(AiRules, StringComparer.OrdinalIgnoreCase);
             var nl = (rules != null && rules.IndexOf("\r\n", StringComparison.Ordinal) >= 0) ? "\r\n" : "\n";
             var sb = new StringBuilder();
-            for (int i = 0; i < OpenAiRules.Length; i++) sb.Append(OpenAiRules[i]).Append(nl);
+            for (int i = 0; i < AiRules.Length; i++) sb.Append(AiRules[i]).Append(nl);
 
             var rawLines = (rules ?? "").Replace("\r", "").Split('\n');
             var rest = new List<string>();
@@ -411,16 +535,21 @@ namespace V2rayNSwitch
             return sb.ToString();
         }
 
-        /// <summary>生成与 21 条 OpenAI 路由规则对应的 [DNS Rule] 列表（走 foreign DoH）。</summary>
-        public static string[] BuildOpenAiDnsRules()
+        /// <summary>生成与 AI 专用规则对应的 [DNS Rule] 列表（只取域名规则，IP-CIDR 不能写进 DNS Rule；全部走 foreign DoH）。</summary>
+        public static string[] BuildAiDnsRules()
         {
-            var res = new string[OpenAiRules.Length];
-            for (int i = 0; i < OpenAiRules.Length; i++)
+            var list = new List<string>();
+            for (int i = 0; i < AiRules.Length; i++)
             {
-                var parts = OpenAiRules[i].Split(',');
-                res[i] = parts.Length >= 2 ? (parts[0] + "," + parts[1] + ",foreign") : OpenAiRules[i];
+                var parts = AiRules[i].Split(',');
+                if (parts.Length < 2) continue;
+                var kind = parts[0].Trim();
+                if (!string.Equals(kind, "DOMAIN", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(kind, "DOMAIN-SUFFIX", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                list.Add(kind + "," + parts[1].Trim() + ",foreign");
             }
-            return res;
+            return list.ToArray();
         }
 
         /// <summary>
@@ -517,9 +646,9 @@ namespace V2rayNSwitch
         /// <summary>
         /// 原地修补 binConfigs\config.json（velocore INI 格式）：
         ///   [General]    block-quic = auto, enable-ipv6 = false, sniff = true（mode=direct → rule）
-        ///   [Rule]       21 条 OpenAI 规则置顶，保留原有其他规则
+        ///   [Rule]       AI 专用规则（OpenAI/Claude/Gemini/Antigravity）置顶，保留原有其他规则
         ///   [DNS Server] 确保 domestic 与 foreign (... via=proxy)
-        ///   [DNS Rule]   确保 21 条 OpenAI 域名走 foreign + FINAL,foreign
+        ///   [DNS Rule]   确保 AI 专用域名规则走 foreign + FINAL,foreign
         ///   [Tun]        enable = true, auto-route = true, ipv6 = block
         /// 保留 [Host] / [Proxy] / [Proxy Group] 及所有其他未知键原样不动。
         /// </summary>
@@ -541,9 +670,9 @@ namespace V2rayNSwitch
             // [Rule]
             var rule = FindOrAddSection(blocks, "[Rule]");
             var ruleText = string.Join("\n", rule.Lines.ToArray());
-            if (!HasOpenAiRulesAtTop(ruleText))
+            if (!HasAiRulesAtTop(ruleText))
             {
-                var rebuilt = PutOpenAiRulesFirst(ruleText).Replace("\r", "").Split('\n');
+                var rebuilt = PutAiRulesFirst(ruleText).Replace("\r", "").Split('\n');
                 rule.Lines.Clear();
                 for (int i = 0; i < rebuilt.Length; i++)
                 {
@@ -634,7 +763,7 @@ namespace V2rayNSwitch
 
         static void PatchDnsRuleLines(List<string> lines)
         {
-            var openAiDns = BuildOpenAiDnsRules();
+            var openAiDns = BuildAiDnsRules();
             var openAiSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < openAiDns.Length; i++) openAiSet.Add(openAiDns[i].Replace(" ", ""));
 
@@ -1043,7 +1172,7 @@ namespace V2rayNSwitch
                     basic["VeloBlockQuic"] = RecommendedQuicMode;
 
                     var rules = V2Config.GetStr(basic, "VeloRoutingRules", "");
-                    if (!HasOpenAiRulesAtTop(rules)) basic["VeloRoutingRules"] = PutOpenAiRulesFirst(rules);
+                    if (!HasAiRulesAtTop(rules)) basic["VeloRoutingRules"] = PutAiRulesFirst(rules);
 
                     var dns = V2Config.EnsureDict(raw, "VeloDNSItem");
                     dns["SplitDnsEnabled"] = true;
@@ -1186,7 +1315,7 @@ namespace V2rayNSwitch
                 var c = InspectRuntime(true);
                 log("  " + (c.Quic ? "✓" : "✗") + " [General] block-quic = " + RecommendedQuicMode
                     + (string.IsNullOrEmpty(c.QuicMode) || c.Quic ? "" : "（当前为 " + c.QuicMode + "）"));
-                log("  " + (c.Rule ? "✓" : "✗") + " [Rule] 完整 21 条 OpenAI 域名规则（置顶）");
+                log("  " + (c.Rule ? "✓" : "✗") + " [Rule] 完整 " + AiRules.Length + " 条 AI 专用规则（置顶）");
                 log("  " + (c.Dns ? "✓" : "✗") + " [DNS Server] foreign … via=proxy + [DNS Rule] FINAL,foreign");
                 log("  " + (c.TunOn ? "✓" : "✗") + " [Tun] enable = true");
                 log("  " + (c.Ipv6 ? "✓" : "✗") + " [Tun] ipv6 = block（且 [General] enable-ipv6 = false）");
@@ -1196,8 +1325,8 @@ namespace V2rayNSwitch
                 bool liveRulesOk = false;
                 if (VeloApi.Alive())
                 {
-                    liveRulesOk = LiveRulesHaveOpenAiAtTop(VeloApi.GetRules());
-                    log("  " + (liveRulesOk ? "✓" : "!") + " 运行中内核路由表前 21 条为 OpenAI 专用分流");
+                    liveRulesOk = LiveRulesHaveAiAtTop(VeloApi.GetRules());
+                    log("  " + (liveRulesOk ? "✓" : "!") + " 运行中内核路由表前 " + AiRules.Length + " 条为 AI 专用分流（OpenAI/Claude/Gemini/Antigravity）");
                 }
 
                 bool allOk = Inspect(true).AllOk && (!c.BinExists || c.AllOk) && physicalOk;
@@ -1393,7 +1522,7 @@ namespace V2rayNSwitch
 
                     r.QuicMode = GetIniValueFromLines(genLines, "block-quic");
                     r.Quic = string.Equals(r.QuicMode, RecommendedQuicMode, StringComparison.OrdinalIgnoreCase);
-                    r.Rule = ruleSec != null && HasOpenAiRulesAtTop(string.Join("\n", ruleSec.Lines.ToArray()));
+                    r.Rule = ruleSec != null && HasAiRulesAtTop(string.Join("\n", ruleSec.Lines.ToArray()));
 
                     var foreignVal = GetIniValueFromLines(dnsServerLines, "foreign");
                     bool foreignViaProxy = !string.IsNullOrEmpty(foreignVal)

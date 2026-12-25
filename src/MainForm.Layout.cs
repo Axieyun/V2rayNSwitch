@@ -25,6 +25,8 @@ namespace V2rayNSwitch
         Button _btnCodexDoc;
         Button _btnCodexUndo;
         Button _btnCodexCheck;
+        Button _btnRuleMode;
+        Button _btnLocGuard;
         FlatButton _btnCodexSetup;
         Label _lblV6;
         Badge _badgeTun, _badgeDns;
@@ -54,6 +56,7 @@ namespace V2rayNSwitch
         ComboBox _cmbWebRtc, _cmbInterval;
         Button _btnWebRtcTest;
         CheckBox _chkWatch, _chkAutoHeal, _chkFallback;
+        CheckBox _chkRulePersist;
         Label _lblWatch, _lblWebRtcHelp;
         System.Windows.Forms.Timer _watchTimer;
         readonly HashSet<string> _alertKeys = new HashSet<string>();
@@ -613,7 +616,32 @@ namespace V2rayNSwitch
                 Core.SkipRestart = _chkNoRestart.Checked;
                 Core.SaveSettings();
             };
-            sec.Controls.AddRange(new Control[] { _chkTz, _chkLang, _chkHttpOnly, _chkNoRestart });
+            // 持久化模式：勾上后「是哪个状态就持久化哪个状态」——
+            // 目标存在 Core.RuleModePersistTarget（点左边的 rule/global 切换按钮会同步更新）。
+            // 只要本程序在运行，发现内核模式和目标不一致就自动切回目标；本程序自己重启也保持。
+            _chkRulePersist = UI.Check("持久化模式", Metrics.Padding + 684, optY, 130);
+            _chkRulePersist.Checked = Core.RuleModePersistent;
+            _chkRulePersist.CheckedChanged += async (s, e) =>
+            {
+                if (_uiSyncing) return;   // 程序回填设置时不算用户操作
+                Core.RuleModePersistent = _chkRulePersist.Checked;
+                if (Core.RuleModePersistent)
+                {
+                    // 勾上的这一刻，把「当前运行模式」记成要持久化的目标
+                    string cur = await Task.Run(() => GetCurrentProxyMode());
+                    if (cur == "global" || cur == "rule") Core.RuleModePersistTarget = cur;
+                    Core.SaveSettings();
+                    Log("持久化模式已开启（目标 " + Core.RuleModePersistTarget
+                        + "）：只要本程序在运行，发现内核模式被改掉就自动切回 " + Core.RuleModePersistTarget,
+                        Skin.Cur.Success);
+                }
+                else
+                {
+                    Core.SaveSettings();
+                    Log("持久化模式已关闭：不再自动切回目标模式（当前模式保持不变）", Skin.Cur.TextMuted);
+                }
+            };
+            sec.Controls.AddRange(new Control[] { _chkTz, _chkLang, _chkHttpOnly, _chkNoRestart, _chkRulePersist });
 
             // 手动国家
             int cty = optY + 30;
@@ -729,6 +757,13 @@ namespace V2rayNSwitch
                 bx += r.Item3 + 6;
             }
 
+            // 位置防泄露：一键收紧 / 还原（文案随当前状态切换）
+            _btnLocGuard = UI.Button("位置防泄露：一键收紧", bx + 4, ry, 174, 24);
+            _btnLocGuard.BackColor = Skin.Cur.InfoDim;
+            _btnLocGuard.ForeColor = Skin.Cur.Info;
+            _btnLocGuard.Click += async (s, e) => await RunLocationGuardAsync();
+            sec.Controls.Add(_btnLocGuard);
+
             // 实测按钮组
             var probeY = ry + 28;
             _btnDnsLeak = UI.Button("实测 DNS 泄露", Metrics.Padding + 68, probeY, 116, 24);
@@ -831,7 +866,7 @@ namespace V2rayNSwitch
             // 节点挂了自动换线（h3/QUIC 在限 UDP 的网络会忽然不通）——
             // 勾上后：出口连续 2 次探测失败 → 自动切到最快的 TCP 备用节点；
             // 原节点恢复（延迟连续 2 次通）→ 自动切回。切完同时对齐时区/语言。
-            _chkFallback = UI.Check("节点挂了自动换线", Metrics.Padding + 568, cxY + 1, 150);
+            _chkFallback = UI.Check("节点挂了自动换线", Metrics.Padding + 568, cxY + 1, 140);
             _chkFallback.Checked = Core.AutoFallbackNode;
             _chkFallback.CheckedChanged += (s, e) =>
             {
@@ -844,6 +879,15 @@ namespace V2rayNSwitch
                     Skin.Cur.TextMuted);
             };
             sec.Controls.Add(_chkFallback);
+
+            // rule ↔ global 切换按钮：点一次切到另一个模式（内核热切换，不重启 v2rayN）。
+            // 按钮文字按当前运行模式动态显示「切到 global 模式」/「切到 rule 模式」；
+            // 若勾了「持久化模式」，切换后目标模式同步更新成新状态。
+            _btnRuleMode = UI.Button("切到 rule 模式", Metrics.Padding + 716, cxY, 110, 24);
+            _btnRuleMode.BackColor = Skin.Cur.InfoDim;
+            _btnRuleMode.ForeColor = Skin.Cur.Info;
+            _btnRuleMode.Click += async (s, e) => await ToggleProxyModeAsync();
+            sec.Controls.Add(_btnRuleMode);
 
             // 操作区高度已由 Metrics.ActionSectionH 统一给，这里不再二次改尺寸。
             // （原来有两行互相覆盖：先设 312 又设 282，纯属历史遗留）

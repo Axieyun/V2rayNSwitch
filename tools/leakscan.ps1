@@ -46,6 +46,13 @@ $PUBLIC_DNS = @(
     '77.88.8.8', '77.88.8.1'                   # Yandex
 )
 
+# 公共 AI 厂商公布的分流 IP 网段基址（来自 Anthropic 的 Clash 规则，用于 AI 分流 IP-CIDR）
+# 这些是厂商公开的网段地址，不是个人隐私
+$PUBLIC_AI_RULE_NETS = @(
+    '34.8.0.0', '160.79.104.0',                # Anthropic
+    '153.61.208.0', '153.61.224.0'             # Anthropic
+)
+
 # Clash 的 fake-ip 默认网段 —— 这是本地虚拟地址，不是真实出口
 # 198.18.0.0/15 是 RFC 2544 的 benchmark 网段，Clash 拿它做 fake-ip
 $FAKE_IP_NETS = @('198.18.0.0/15', '198.19.0.0/16')
@@ -61,6 +68,7 @@ function Test-IsIgnorable {
     param([string]$ip)
 
     if ($PUBLIC_DNS -contains $ip) { return $true }
+    if ($PUBLIC_AI_RULE_NETS -contains $ip) { return $true }
 
     $q = $ip.Split('.')
     if ($q.Length -ne 4) { return $true }
