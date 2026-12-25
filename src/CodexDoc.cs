@@ -49,14 +49,15 @@ namespace V2rayNSwitch
 
 
 ──────────────────────────────────────────────────────────────
-  3. 强制 TCP，远离 UDP（拦 QUIC）
+  3. 避免不必要的 QUIC
 ──────────────────────────────────────────────────────────────
 
-  Codex 走 HTTPS（TCP）。代理允许 UDP/QUIC 会丢包、绕规则、
-  甚至 WebRTC 泄露真实 IP。
+  Codex 走 HTTPS（TCP）。完全硬拦 UDP/QUIC 在部分节点上会让
+  切换节点时的 DNS 或 HTTP/3 路径一起失效。
 
-  → 一键设置：VeloBlockQuic = on  →  config.json 的 block-quic = on
-    （实测：要完整重启 v2rayN 才落到 config.json）
+  → 一键设置：VeloBlockQuic = auto → config.json 的 block-quic = auto
+    由内核按节点能力判断，降低切节点后整网卡住的风险。
+    （要完整重启 v2rayN 才落到 config.json）
 
 
 ──────────────────────────────────────────────────────────────
@@ -148,18 +149,19 @@ namespace V2rayNSwitch
   图形界面：点「一键设置 Codex 环境」——
     会停掉 v2rayN → 写 guiNConfig → 重启 v2rayN →
     等内核回来 → 校验 config.json 每一项 → （管理员）关物理网卡 IPv6
-    注意：重启 v2rayN 会断当前连接几秒。
+    注意：重启 v2rayN 会断当前连接几秒。设置前会保存一次回滚快照。
 
   命令行：
     V2rayNSwitch.exe --codex-status    看当前是不是 Codex 环境
     V2rayNSwitch.exe --codex-setup     一键设置（同上，需要时可提权）
+    V2rayNSwitch.exe --codex-undo      恢复最近一次设置前的配置
 
   用法说明：
     · 本工具不修改节点订阅、不改你在 v2rayN 里的节点选择。
     · 改完若某项 ✗ —— 多半是 v2rayN 没起来或内核没加载，
       到 v2rayN 里点一下「重启服务」再看。
-    · 之前的状态保存在 guiNConfig.json.bak-v2rayNSwitch，
-      想回退把它改回文件名（先关 v2rayN）即可。
+    · 「回滚 Codex」会恢复 guiNConfig.json.codex-before，
+      并尝试恢复设置前的物理网卡 IPv6 状态。
 
 ══════════════════════════════════════════════════════════════
 ";

@@ -111,6 +111,18 @@ namespace V2rayNSwitch
         public static volatile bool Cancel;
         public static volatile bool Running;
 
+        /// <summary>节点名 → transport（h3/h2/TCP），Run() 开头从 velo-nodes.conf 读一次</summary>
+        static Dictionary<string, string> NodeTransportMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>查某节点名对应的 transport（h3/h2/TCP）；没有返回 ""</summary>
+        public static string TransportOf(string node)
+        {
+            if (string.IsNullOrEmpty(node)) return "";
+            string t;
+            if (NodeTransportMap != null && NodeTransportMap.TryGetValue(node, out t)) return t;
+            return "";
+        }
+
         // =================================================================
         // 结果模型
         // =================================================================
@@ -191,6 +203,32 @@ namespace V2rayNSwitch
             public string Note = "";
 
             public bool Ok { get { return !string.IsNullOrEmpty(Ip); } }
+
+            /// <summary>
+            /// 传输方式（来自 velo-nodes.conf 的 transport=：h3 / h2 / TCP）。
+            /// h3 = QUIC = UDP —— 有些宽带/校园网限 UDP，这类节点会超时；
+            /// h2 / TCP 在同一条网络里通常还能用（2026-12-24 实测）。
+            /// </summary>
+            public string Transport = "";
+
+            /// <summary>表格里的协议短标签：h3(UDP) / h2 / TCP / 空</summary>
+            public string TransportCell()
+            {
+                if (string.IsNullOrEmpty(Transport)) return "—";
+                var t = Transport.ToLowerInvariant();
+                if (t == "h3") return "h3/udp";
+                return t;
+            }
+
+            /// <summary>是不是走 QUIC/UDP 的节点（h3）</summary>
+            public bool IsUdpTransport
+            {
+                get
+                {
+                    var t = (Transport ?? "").ToLowerInvariant();
+                    return t == "h3" || t == "quic" || t == "udp";
+                }
+            }
 
             /// <summary>
             /// 硬信号（Tor/代理/机房）是否成立 —— **Sa 与 Local 取并集**。
@@ -370,6 +408,10 @@ namespace V2rayNSwitch
             if (Running) { r.Error = "已经有一轮体检在跑"; return r; }
             Running = true;
             Cancel = false;
+
+            // 传输方式表（h3 / h2 / TCP）—— 内核 /proxies 不给 transport，
+            // 只能从 velo-nodes.conf 读（见 V2Config.ReadNodeTransports）。
+            NodeTransportMap = V2Config.ReadNodeTransports();
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string group = null;
@@ -700,6 +742,7 @@ namespace V2rayNSwitch
                                Dictionary<string, int> delay, Action<string> log, int idx, int total)
         {
             var row = new Row { Node = node };
+            row.Transport = TransportOf(node);
             int d;
             if (delay.TryGetValue(node, out d)) row.DelayMs = d;
 
@@ -1056,6 +1099,21 @@ namespace V2rayNSwitch
 
             var why = new List<string>();
 
+            // h3（QUIC/UDP）节点在限 UDP 的网里会超时 —— 这不是节点坏。
+            var h3Rows = r.Ranked.Where(x => x.IsUdpTransport).ToList();
+            var tcpRows = r.Ranked.Where(x => !x.IsUdpTransport).ToList();
+            if (b.IsUdpTransport)
+            {
+                var tcpBest = tcpRows.FirstOrDefault();
+                if (tcpBest != null)
+                    why.Add("它是 h3/QUIC（走 UDP），本条网络若限 UDP 会偶发超时；" +
+                            "同网络里 TCP 节点更稳，如「" + tcpBest.Node + "」");
+            }
+            else if (h3Rows.Count > 0 && r.Ranked.Count > 1)
+            {
+                why.Add("另有 " + h3Rows.Count + " 条是 h3/QUIC（UDP）—— 本地限 UDP 时会偶发超时，不是节点坏");
+            }
+
             // 为什么是它
             if (b.Level == 0) why.Add("出口干净，AI 服务通过率最高");
             else if (b.Level == 1) why.Add("机房 IP，Claude 风控略严，但 Gemini 一般没问题");
@@ -1166,8 +1224,8 @@ namespace V2rayNSwitch
             sb.AppendLine();
 
             // 表头
-            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  信誉  人机  出口属性");
-            sb.AppendLine("  " + new string('-', 112));
+            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  信誉  人机  协议     出口属性");
+            sb.AppendLine("  " + new string('-', 120));
 
             int i = 0;
             foreach (var row in r.Ranked)
@@ -1179,6 +1237,7 @@ namespace V2rayNSwitch
                               Util.PadVisual(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
                               Util.PadVisual(row.TrustCell(), 6) +
                               Util.PadVisual(row.HumanCell(), 5) +
+                              Util.PadVisual(row.TransportCell(), 8) +
                               row.AttrText());
             }
 

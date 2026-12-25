@@ -458,5 +458,61 @@ namespace V2rayNSwitch
             }
             catch { return null; }
         }
+
+        // ---------------------------------------------------------------
+        // 节点传输方式（velo-nodes.conf）
+        // ---------------------------------------------------------------
+
+        /// <summary>
+        /// 读 velo-nodes.conf，返回 节点名 → transport（h3 / h2 / TCP …）。
+        ///
+        /// 为什么要读它：内核的 /proxies 只给 type（MASQUE / Mieru），**不给
+        /// transport**。而「带 优化 二字的美国节点会挂」实测是 h3＝QUIC＝UDP
+        /// 被本地网络限了 —— 只有 velo-nodes.conf 的 transport= 才能区分。
+        ///
+        /// 格式：每行 `节点名 = masque, "host", 443, ... transport="h3" ...`
+        /// 没有 transport= 的（mieru 走 TCP 有时写 transport="TCP"）→ 用 proto 兜底：
+        ///   masque → h3 未知时留 ""；mieru → "TCP"。
+        /// </summary>
+        public static Dictionary<string, string> ReadNodeTransports()
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (string.IsNullOrEmpty(NodesConfPath) || !File.Exists(NodesConfPath)) return map;
+                foreach (var raw in File.ReadAllLines(NodesConfPath, Encoding.UTF8))
+                {
+                    var line = (raw ?? "").Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var name = line.Substring(0, eq).Trim();
+                    if (name.Length == 0 || name[0] == '#') continue;
+
+                    var val = line.Substring(eq + 1);
+                    int comma = val.IndexOf(',');
+                    var proto = (comma > 0 ? val.Substring(0, comma) : val).Trim().ToLowerInvariant();
+
+                    string tr = "";
+                    int ti = val.IndexOf("transport=", StringComparison.OrdinalIgnoreCase);
+                    if (ti >= 0)
+                    {
+                        int q1 = val.IndexOf('"', ti);
+                        if (q1 >= 0)
+                        {
+                            int q2 = val.IndexOf('"', q1 + 1);
+                            if (q2 > q1) tr = val.Substring(q1 + 1, q2 - q1 - 1);
+                        }
+                    }
+                    if (tr.Length == 0)
+                    {
+                        if (proto == "mieru") tr = "TCP";
+                        else if (proto == "masque") tr = "h3";   // 没写 transport 的 masque 按 h3 算
+                    }
+                    map[name] = tr;
+                }
+            }
+            catch { }
+            return map;
+        }
     }
 }

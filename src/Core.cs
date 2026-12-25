@@ -343,6 +343,16 @@ namespace V2rayNSwitch
         public static bool AutoRestartCore = true;
 
         /// <summary>
+        /// 「节点挂了自动兜底」（默认开）。
+        ///
+        /// h3（QUIC/UDP）节点在限 UDP 的网络里会莫名其妙超时（整条不通）。
+        /// 出口连续探测失败 2 次（约 24 秒）→ 自动切到一条 TCP（h2/mieru）
+        /// 节点并重新对齐时区 / 语言；原节点恢复（delay 连续 2 次通）→ 切回。
+        /// 切回时也重新对齐时区 / 语言，所以 AI 站点看到的地区始终一致。
+        /// </summary>
+        public static bool AutoFallbackNode = true;
+
+        /// <summary>
         /// 改完配置后不重启 Clash（默认开）。
         ///
         /// ## 为什么默认改成 true
@@ -553,6 +563,8 @@ namespace V2rayNSwitch
                         VeloCtlPipe = v;
                     else if (k == "auto_restart_core")
                         AutoRestartCore = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "auto_fallback_node")
+                        AutoFallbackNode = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 }
             }
             catch { }
@@ -580,6 +592,7 @@ namespace V2rayNSwitch
                 sb.AppendLine("skip_restart=" + (SkipRestart ? "1" : "0"));
                 sb.AppendLine("velo_ctl_pipe=" + VeloCtlPipe);
                 sb.AppendLine("auto_restart_core=" + (AutoRestartCore ? "1" : "0"));
+                sb.AppendLine("auto_fallback_node=" + (AutoFallbackNode ? "1" : "0"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
                 return true;
             }
@@ -3587,10 +3600,11 @@ namespace V2rayNSwitch
                 //
                 //   --codex-status  只读：看当前 guiNConfig 是不是已经配好
                 //   --codex-setup   写入 + 重启 v2rayN + 校验 config.json
+                //   --codex-undo    恢复最近一次设置前的配置和物理 IPv6 状态
                 //
-                // 覆盖：TLS 指纹 chrome / 拦 QUIC / OpenAI 分流（21 条域名）/
+                // 覆盖：TLS 指纹 chrome / QUIC auto / OpenAI 分流（21 条域名）/
                 //       分路 DNS（foreign via=proxy）/ 禁 IPv6（TUN 侧 + 管理员时物理网卡）
-                if (a == "--codex-status" || a == "--codex-setup")
+                if (a == "--codex-status" || a == "--codex-setup" || a == "--codex-undo")
                 {
                     TryAttachConsole();
                     Core.Initialize();
@@ -3608,6 +3622,13 @@ namespace V2rayNSwitch
                         Console.WriteLine("  " + (cs.AllOk ? "已经是 Codex 环境" : "还没配全 —— 跑 --codex-setup"));
                         Console.WriteLine();
                         Environment.ExitCode = cs.AllOk ? 0 : 2;
+                        return;
+                    }
+
+                    if (a == "--codex-undo")
+                    {
+                        bool undone = CodexEnv.Undo(delegate(string m) { Console.WriteLine("  " + m); });
+                        Environment.ExitCode = undone ? 0 : 1;
                         return;
                     }
 
@@ -4118,8 +4139,9 @@ namespace V2rayNSwitch
                     Console.WriteLine("  V2rayNSwitch.exe --lang-status  查看浏览器语言当前是什么");
                     Console.WriteLine("  V2rayNSwitch.exe --lang-restore 浏览器语言恢复「跟随系统」（会先关浏览器）");
                     Console.WriteLine("  V2rayNSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
-                    Console.WriteLine("  V2rayNSwitch.exe --codex-status 看 Codex 环境（TLS指纹/拦QUIC/OpenAI分流/分路DNS/禁IPv6）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-status 看 Codex 环境（TLS指纹/QUIC auto/OpenAI分流/分路DNS/禁IPv6）");
                     Console.WriteLine("  V2rayNSwitch.exe --codex-setup  一键设置 Codex 使用环境（会重启 v2rayN）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-undo   回滚最近一次 Codex 设置（会重启 v2rayN）");
                     Console.WriteLine("  V2rayNSwitch.exe --ipv6 [status|off|on] [all|global]");
                     Console.WriteLine("                                 查看 / 关闭 / 恢复 IPv6");
                     Console.WriteLine("  V2rayNSwitch.exe --settings     查看设置文件内容与 schema 版本");

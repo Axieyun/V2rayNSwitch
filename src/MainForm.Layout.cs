@@ -12,6 +12,8 @@ namespace V2rayNSwitch
     {
         // ---- 状态显示 ----
         Label _vExe, _vDir, _vTun, _vDns, _vStack, _vTz, _vLang, _vExit;
+        Label _cExe, _cDir, _cTun, _cDns, _cStack, _cTz, _cLang, _cExit;
+        Label _hintProxy, _hintLocal, _hintCodex;
         Button _btnHideExit;
         Button _btnDnsLeak;
         Button _btnIpRisk;
@@ -21,6 +23,7 @@ namespace V2rayNSwitch
         Button _btnClaudeExit;
         Button _btnV6Off, _btnV6On, _btnV6Doc;
         Button _btnCodexDoc;
+        Button _btnCodexUndo;
         FlatButton _btnCodexSetup;
         Label _lblV6;
         Badge _badgeTun, _badgeDns;
@@ -49,7 +52,7 @@ namespace V2rayNSwitch
         // ---- WebRTC / 巡查 ----
         ComboBox _cmbWebRtc, _cmbInterval;
         Button _btnWebRtcTest;
-        CheckBox _chkWatch, _chkAutoHeal;
+        CheckBox _chkWatch, _chkAutoHeal, _chkFallback;
         Label _lblWatch, _lblWebRtcHelp;
         System.Windows.Forms.Timer _watchTimer;
         readonly HashSet<string> _alertKeys = new HashSet<string>();
@@ -60,8 +63,11 @@ namespace V2rayNSwitch
         ToolTip _tips;
 
         // ---- 三个面板（Relayout 要按窗口尺寸重排它们）----
+        Panel _header;
+        Label _headerTitle, _headerSub, _headerState;
         Panel _upper;                    // 可滚动容器：装状态区 + 操作区
         Panel _secStatus, _secAction, _secLog;
+        readonly List<Panel> _statusCards = new List<Panel>();
         StatusStrip _statusBar;
         Label _lblV6Hint;
 
@@ -143,15 +149,24 @@ namespace V2rayNSwitch
             int w = Math.Max(1, ClientSize.Width - gap * 2);
 
             int statusH = _statusBar != null ? _statusBar.Height : Px(22);
-            int usable = ClientSize.Height - statusH - gap * 3;
+            int headerH = _header != null ? Px(50) : 0;
+            int top = gap + headerH + gap;
+            int usable = ClientSize.Height - top - statusH - gap;
 
             int full = Px(Metrics.StatusSectionH) + gap + Px(Metrics.ActionSectionH);
             int upperH = Math.Max(1, Math.Min(full, usable - Px(Metrics.LogSectionMinH)));
             int logH = Math.Max(Px(Metrics.LogSectionMinH), usable - upperH);
 
+            if (_header != null)
+            {
+                _header.Bounds = new Rectangle(gap, gap, w, headerH);
+                if (_headerState != null)
+                    _headerState.Bounds = new Rectangle(Math.Max(Px(280), w - Px(330)), Px(12), Px(300), Px(28));
+            }
+
             // ---- 上区可滚动容器 ----
             _upper.SuspendLayout();
-            _upper.Bounds = new Rectangle(gap, gap, w, upperH);
+            _upper.Bounds = new Rectangle(gap, top, w, upperH);
 
             // 需要竖滚动条时把内宽减掉滚动条宽度，否则内容会被压到看不见
             int innerW = Math.Max(Px(846),
@@ -164,6 +179,7 @@ namespace V2rayNSwitch
                 scroll.Y + Px(Metrics.StatusSectionH) + gap,
                 innerW, Px(Metrics.ActionSectionH));
             RelayoutStatusInner(innerW);
+            RelayoutActionInner(innerW);
 
             // IPv6 提示行：宽度按面板可用空间算，别越过右边界
             if (_lblV6Hint != null)
@@ -176,23 +192,87 @@ namespace V2rayNSwitch
             _upper.ResumeLayout(true);
 
             // ---- 日志区：固定在底部，不随上区滚动 ----
-            _secLog.Bounds = new Rectangle(gap, upperH + gap * 2, w, logH);
+            _secLog.Bounds = new Rectangle(gap, top + upperH + gap, w, logH);
             RelayoutLogInner();
         }
 
         /// <summary>状态区内部：值标签按面板宽度重算，右侧按钮贴边</summary>
         void RelayoutStatusInner(int panelW)
         {
-            int right = panelW - Px(92);
-            foreach (var v in new[] { _vExe, _vDir, _vStack, _vTz, _vLang, _vExit, _vTun, _vDns })
+            if (_cExe == null) return;
+
+            int pad = Px(Metrics.Padding);
+            int gap = Px(Metrics.Gap);
+            int colW = Math.Max(Px(190), (panelW - pad * 2 - gap * 2) / 3);
+            int rowH = Px(50);
+            int y = Px(22);
+
+            var cards = new[]
             {
-                if (v == null) continue;
-                int ww = right - v.Left - Px(Metrics.Padding);
-                v.Width = Math.Max(Px(80), ww);
-            }
+                new Point(pad, y), new Point(pad + colW + gap, y), new Point(pad + (colW + gap) * 2, y),
+                new Point(pad, y + rowH), new Point(pad + colW + gap, y + rowH), new Point(pad + (colW + gap) * 2, y + rowH),
+                new Point(pad, y + rowH * 2), new Point(pad + colW + gap, y + rowH * 2),
+            };
+            for (int i = 0; i < _statusCards.Count && i < cards.Length; i++)
+                _statusCards[i].Bounds = new Rectangle(cards[i].X, cards[i].Y, i == 7 ? colW * 2 + gap : colW, Px(44));
+
+            // 3-column status card grid. The value labels remain the same controls,
+            // so RefreshStatus keeps working without a second data model.
+            PlaceStatusField(_cTun, _vTun, pad, y, colW, true);
+            PlaceStatusField(_cDns, _vDns, pad + colW + gap, y, colW, true);
+            PlaceStatusField(_cStack, _vStack, pad + (colW + gap) * 2, y, colW, false);
+
+            PlaceStatusField(_cExit, _vExit, pad, y + rowH, colW, false);
+            PlaceStatusField(_cTz, _vTz, pad + colW + gap, y + rowH, colW, false);
+            PlaceStatusField(_cLang, _vLang, pad + (colW + gap) * 2, y + rowH, colW, false);
+
+            PlaceStatusField(_cExe, _vExe, pad, y + rowH * 2, colW, false);
+            PlaceStatusField(_cDir, _vDir, pad + colW + gap, y + rowH * 2, colW * 2 + gap, false);
 
             if (_btnHideExit != null)
-                _btnHideExit.Left = right;
+                _btnHideExit.Bounds = new Rectangle(pad + 84, y + rowH + Px(20), Px(64), Px(22));
+        }
+
+        void PlaceStatusField(Label caption, Label value, int x, int y, int width, bool badgeRow)
+        {
+            if (caption == null || value == null) return;
+            caption.Bounds = new Rectangle(x + Px(8), y + Px(3), width - Px(16), Px(16));
+            caption.Font = Fonts.Small;
+            value.Bounds = new Rectangle(x + Px(8), y + Px(19), width - Px(16), Px(22));
+            value.Font = Fonts.Body;
+
+            if (badgeRow)
+            {
+                if (value == _vTun && _badgeTun != null)
+                {
+                    _badgeTun.Bounds = new Rectangle(x + Px(8), y + Px(20), Px(72), Px(20));
+                    value.Left = x + Px(88);
+                    value.Width = Math.Max(Px(70), width - Px(96));
+                }
+                else if (value == _vDns && _badgeDns != null)
+                {
+                    _badgeDns.Bounds = new Rectangle(x + Px(8), y + Px(20), Px(96), Px(20));
+                    value.Left = x + Px(112);
+                    value.Width = Math.Max(Px(70), width - Px(120));
+                }
+            }
+        }
+
+        void RelayoutActionInner(int panelW)
+        {
+            int pad = Px(Metrics.Padding);
+            int gap = Px(Metrics.Gap);
+            int bigW = Math.Max(Px(180), (panelW - pad * 2 - gap * 2) / 3);
+            int y = pad + Px(6);
+
+            if (_btnProxy != null) _btnProxy.Bounds = new Rectangle(pad, y, bigW, Px(Metrics.BigButtonHeight));
+            if (_btnLocal != null) _btnLocal.Bounds = new Rectangle(pad + bigW + gap, y, bigW, Px(Metrics.BigButtonHeight));
+            if (_btnCodexSetup != null) _btnCodexSetup.Bounds = new Rectangle(pad + (bigW + gap) * 2, y, bigW, Px(Metrics.BigButtonHeight));
+
+            int hintY = y + Px(Metrics.BigButtonHeight) + Px(2);
+            if (_hintProxy != null) _hintProxy.Bounds = new Rectangle(pad, hintY, bigW, Px(18));
+            if (_hintLocal != null) _hintLocal.Bounds = new Rectangle(pad + bigW + gap, hintY, bigW, Px(18));
+            if (_hintCodex != null) _hintCodex.Bounds = new Rectangle(pad + (bigW + gap) * 2, hintY, bigW, Px(18));
         }
 
         /// <summary>日志区内部：文本框和底部按钮跟着面板走</summary>
@@ -242,7 +322,7 @@ namespace V2rayNSwitch
         // =====================================================================
         void BuildWindow()
         {
-            Text = "V2rayN 一键切换";
+            Text = "V2rayN 网络控制台";
 
             // ---- 高 DPI：用系统真实的 DPI 算窗口尺寸 ----
             // 要在 Handle 创建之前就设对尺寸：DPI 从屏幕取（还没 Handle）。
@@ -261,6 +341,42 @@ namespace V2rayNSwitch
             Location = new Point(work.Left + (work.Width - Width) / 2,
                                  work.Top + (work.Height - Height) / 2);
             MaximizedBounds = work;
+
+            // Persistent dashboard header. It gives the window a clear identity
+            // and keeps the live connection state visible while the log scrolls.
+            _header = new Panel
+            {
+                BackColor = Skin.Cur.Bg1,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _headerTitle = new Label
+            {
+                Text = "V2rayN 网络控制台",
+                Font = Fonts.Title,
+                ForeColor = Skin.Cur.TextPrimary,
+                AutoSize = true,
+                Location = new Point(Px(16), Px(8)),
+            };
+            _headerSub = new Label
+            {
+                Text = "连接 · 分流 · 诊断 · 出口一致性",
+                Font = Fonts.Small,
+                ForeColor = Skin.Cur.TextMuted,
+                AutoSize = true,
+                Location = new Point(Px(18), Px(35)),
+            };
+            _headerState = new Label
+            {
+                Text = "正在连接…",
+                Font = Fonts.Body,
+                ForeColor = Skin.Cur.TextMuted,
+                TextAlign = ContentAlignment.MiddleRight,
+                AutoEllipsis = true,
+            };
+            _header.Controls.Add(_headerTitle);
+            _header.Controls.Add(_headerSub);
+            _header.Controls.Add(_headerState);
+            Controls.Add(_header);
 
             // 上面两个面板放进可滚动容器 —— 小屏 / 高 DPI 下可以滚着看，
             // 日志区（含底部按钮）永远固定可见，不会被裁掉。
@@ -298,55 +414,70 @@ namespace V2rayNSwitch
         // =====================================================================
         void BuildStatusSection()
         {
-            var sec = UI.Section("当前状态", Metrics.Gap, Metrics.Gap,
+            var sec = UI.Section("连接概览", Metrics.Gap, Metrics.Gap,
                 ClientSize.Width - Metrics.Gap * 3, Metrics.StatusSectionH);
             // 不再靠 Anchor 单独管宽度 —— Relayout() 会按客户区统一算
             sec.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _upper.Controls.Add(sec);
             _secStatus = sec;
 
+            _statusCards.Clear();
+            for (int i = 0; i < 8; i++)
+            {
+                var card = new Panel
+                {
+                    BackColor = Skin.Cur.Bg2,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Tag = "status-card",
+                };
+                _statusCards.Add(card);
+                sec.Controls.Add(card);
+            }
+
             int y = Metrics.Padding;
             int labelX = Metrics.Padding;
-            // 88 → 108：原来「浏览器语言」5 个字放不下，
-            // Label 会裁掉首字符（显示成「览器语言」或首字缺笔画）。
             int valueX = Metrics.Padding + 108;
             int valueW = sec.Width - valueX - Metrics.Padding - 92;
 
-            _vExe = Row(sec, "v2rayN 程序", labelX, valueX, ref y, valueW);
-            _vDir = Row(sec, "配置目录", labelX, valueX, ref y, valueW);
+            // The controls are arranged into cards in RelayoutStatusInner.
+            // Keep the labels as fields so the grid can react to DPI and width.
+            _cExe = UI.Caption("v2rayN 程序", labelX, y);
+            _vExe = UI.Value(valueX, y, valueW);
+            sec.Controls.Add(_cExe); sec.Controls.Add(_vExe);
+            _cDir = UI.Caption("配置目录", labelX, y);
+            _vDir = UI.Value(valueX, y, valueW);
+            sec.Controls.Add(_cDir); sec.Controls.Add(_vDir);
 
-            // TUN 行用徽章
-            sec.Controls.Add(UI.Caption("TUN", labelX, y));
+            // TUN card with badge
+            _cTun = UI.Caption("TUN", labelX, y);
             _badgeTun = new Badge
             {
                 Location = new Point(valueX, y + 2),
                 Size = new Size(72, 20),
             };
-            sec.Controls.Add(_badgeTun);
+            sec.Controls.Add(_cTun); sec.Controls.Add(_badgeTun);
             _vTun = UI.Value(valueX + 80, y, valueW - 80);
             sec.Controls.Add(_vTun);
-            y += Metrics.RowHeight;
 
-            // DNS 行用徽章
-            sec.Controls.Add(UI.Caption("DNS", labelX, y));
+            // DNS card with badge
+            _cDns = UI.Caption("DNS", labelX, y);
             _badgeDns = new Badge
             {
                 Location = new Point(valueX, y + 2),
                 Size = new Size(96, 20),
             };
-            sec.Controls.Add(_badgeDns);
+            sec.Controls.Add(_cDns); sec.Controls.Add(_badgeDns);
             _vDns = UI.Value(valueX + 104, y, valueW - 104);
             sec.Controls.Add(_vDns);
-            y += Metrics.RowHeight;
 
-            // 这行原来在 Clash 时代显示「TUN 栈」（gvisor / system）。
-            // v2rayN 这边更有用的信息是 **内核模式**（rule / direct / global）——
-            // direct 意味着请求进内核但直接放行，出口还是本机 IP。
-            // 这是 v2rayN 最容易踩的坑，放状态栏里一眼能看到。
-            _vStack = Row(sec, "内核模式", labelX, valueX, ref y, valueW);
-            _vTz = Row(sec, "系统时区", labelX, valueX, ref y, valueW);
-            _vLang = Row(sec, "浏览器语言", labelX, valueX, ref y, valueW);
-            _vExit = Row(sec, "出口 IP", labelX, valueX, ref y, valueW);
+            _cStack = UI.Caption("内核模式", labelX, y); _vStack = UI.Value(valueX, y, valueW);
+            _cTz = UI.Caption("系统时区", labelX, y); _vTz = UI.Value(valueX, y, valueW);
+            _cLang = UI.Caption("浏览器语言", labelX, y); _vLang = UI.Value(valueX, y, valueW);
+            _cExit = UI.Caption("出口 IP", labelX, y); _vExit = UI.Value(valueX, y, valueW);
+            sec.Controls.AddRange(new Control[]
+            {
+                _cStack, _vStack, _cTz, _vTz, _cLang, _vLang, _cExit, _vExit,
+            });
 
             _btnHideExit = UI.Button(Core.HideExitIp ? "显示" : "隐藏",
                 sec.Width - 92, Metrics.Padding + 7 * Metrics.RowHeight, 78, 22);
@@ -437,12 +568,21 @@ namespace V2rayNSwitch
             _btnCodexDoc.Click += (s, e) => CodexDoc.Show(this);
             sec.Controls.Add(_btnCodexDoc);
 
+            _btnCodexUndo = UI.Button("回滚 Codex", 0, 0, 110, 24);
+            _btnCodexUndo.BackColor = Skin.Cur.WarningDim;
+            _btnCodexUndo.ForeColor = Skin.Cur.Warning;
+            _btnCodexUndo.Click += async (s, e) => await RunCodexUndoAsync();
+            sec.Controls.Add(_btnCodexUndo);
+
             // 模式说明
             int hintY = y + Metrics.BigButtonHeight + 2;
-            sec.Controls.Add(Hint("零国内 DNS + TUN/gvisor + 时区语言对齐", Metrics.Padding, hintY, bigW));
-            sec.Controls.Add(Hint("国内 DNS + 北京时区 + 浏览器中文", Metrics.Padding + bigW + Metrics.Gap, hintY, bigW));
-            sec.Controls.Add(Hint("TLS指纹·拦QUIC·分流OpenAI·分路DNS·禁IPv6",
-                Metrics.Padding + (bigW + Metrics.Gap) * 2, hintY, bigW));
+            _hintProxy = Hint("零国内 DNS + TUN/gvisor + 时区语言对齐", Metrics.Padding, hintY, bigW);
+            _hintLocal = Hint("国内 DNS + 北京时区 + 浏览器中文", Metrics.Padding + bigW + Metrics.Gap, hintY, bigW);
+            _hintCodex = Hint("TLS指纹·QUIC auto·分流OpenAI·分路DNS·禁IPv6",
+                Metrics.Padding + (bigW + Metrics.Gap) * 2, hintY, bigW);
+            sec.Controls.Add(_hintProxy);
+            sec.Controls.Add(_hintLocal);
+            sec.Controls.Add(_hintCodex);
             // 选项行
             int optY = hintY + 22;
             _chkTz = UI.Check("不改系统时区", Metrics.Padding, optY, 130);
@@ -663,6 +803,25 @@ namespace V2rayNSwitch
             _btnOpenDir.Size = new Size(110, 24);
             _btnCodexDoc.Location = new Point(Metrics.Padding + 298, cxY);
             _btnCodexDoc.Size = new Size(140, 24);
+            _btnCodexUndo.Location = new Point(Metrics.Padding + 446, cxY);
+            _btnCodexUndo.Size = new Size(110, 24);
+
+            // 节点挂了自动换线（h3/QUIC 在限 UDP 的网络会忽然不通）——
+            // 勾上后：出口连续 2 次探测失败 → 自动切到最快的 TCP 备用节点；
+            // 原节点恢复（延迟连续 2 次通）→ 自动切回。切完同时对齐时区/语言。
+            _chkFallback = UI.Check("节点挂了自动换线", Metrics.Padding + 568, cxY + 1, 150);
+            _chkFallback.Checked = Core.AutoFallbackNode;
+            _chkFallback.CheckedChanged += (s, e) =>
+            {
+                Core.AutoFallbackNode = _chkFallback.Checked;
+                Core.SaveSettings();
+                NodeFallback.Reset();
+                Log(Core.AutoFallbackNode
+                    ? "节点自动换线已开启：出口连续 2 次探测失败会自动切到 TCP 备用节点并切回"
+                    : "节点自动换线已关闭：节点挂了只提示，不自动切",
+                    Skin.Cur.TextMuted);
+            };
+            sec.Controls.Add(_chkFallback);
 
             // 操作区高度已由 Metrics.ActionSectionH 统一给，这里不再二次改尺寸。
             // （原来有两行互相覆盖：先设 312 又设 282，纯属历史遗留）

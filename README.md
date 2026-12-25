@@ -20,11 +20,16 @@
 - **ASN 归属 / 真家宽 vs 伪家宽判定**
 - **Claude AI 信任评分（Trust Score）+ 受限地区警告**
 - **人机流量**（人类/机器访客占比，来自 ip.net.coffee 的 Cloudflare Radar 统计）
-- **一键设置 Codex 使用环境**（TLS 指纹 chrome / 拦 QUIC / OpenAI 分流 / 分路 DNS / 禁 IPv6）
+- **一键设置 Codex 使用环境**（TLS 指纹 chrome / QUIC auto / OpenAI 分流 / 分路 DNS / 禁 IPv6）
 - 网段热度趋势（ip.net.coffee，看这个 /24 最近多热）
 - 节点体检报告保存 + 过期提醒（不用每次重跑）
 
 界面是 WinForms，高 DPI 感知（PerMonitorV2）。
+
+### UI 控制台布局
+
+主窗口现在采用顶部工作台抬头、连接概览卡片、三列主模式操作和固定日志区的布局。
+状态卡片会随窗口宽度重排，主模式按钮会自动伸展，窗口变矮时上方操作区可以滚动，日志区仍保持可见。
 
 ---
 
@@ -67,8 +72,9 @@ V2rayNSwitch.exe --node-scan        节点体检：逐条实测，给出该用�
 V2rayNSwitch.exe --node-scan-last   看上次体检报告（不用重跑）
 V2rayNSwitch.exe --node-test        节点体检（旧名 / 同上）
 V2rayNSwitch.exe --claude-exit      探测 Claude 实际出口（含 IPv6）
-V2rayNSwitch.exe --codex-status     看 Codex 环境（TLS指纹/拦QUIC/OpenAI分流/分路DNS/禁IPv6）
+V2rayNSwitch.exe --codex-status     看 Codex 环境（TLS指纹/QUIC auto/OpenAI分流/分路DNS/禁IPv6）
 V2rayNSwitch.exe --codex-setup      一键设置 Codex 使用环境（会重启 v2rayN）
+V2rayNSwitch.exe --codex-undo       回滚最近一次 Codex 设置（会重启 v2rayN）
 
 V2rayNSwitch.exe --dns-leak         检测 DNS 泄露
 V2rayNSwitch.exe --webrtc-test      检测 WebRTC 泄漏
@@ -103,6 +109,17 @@ RFC 5737 / RFC 3849 文档保留段原样保留。想留完整 IP 就加 `--no-m
 - 每条节点：`ClaudeExit.ProbeTrace` 一次 `cdn-cgi/trace` 同时拿出口 IP 和 Cloudflare loc
 - 结果自动存到 `%LOCALAPPDATA%\V2rayNSwitch\node-scan-latest.json / .txt`；**超过 3 天**会警告；
   取消/失败的那轮**不会覆盖**上次的好结果
+- 报告新增「协议」列（h3/udp、h2、TCP）—— 来自 `velo-nodes.conf` 的 `transport=`
+  （内核 `/proxies` 不给 transport）。h3 = QUIC/UDP，在限 UDP 的网络（校园网/部分宽带）里会偶发超时，
+  h2 / TCP 同网络更稳；推荐里会说明
+
+### 节点挂了自动换线（默认开）
+
+心跳每 12 秒探一次出口：**连续 2 次失败（约 24 秒）** → 自动切到一条 TCP（h2 / mieru）备用节点，
+并重新对齐**系统时区 + 浏览器语言**（浏览器在跑时语言不动，免得把人浏览器关掉）；
+原节点延迟连续 2 次通 → 自动切回（同样对齐）。
+你自己手动切节点时兜底状态立即作废，不跟你抢方向盘。60 秒冷却，不会反复横跳。
+开关：操作区「工具」行的「节点挂了自动换线」复选框；设置项 `auto_fallback_node`。
 
 ---
 
@@ -151,13 +168,14 @@ Claude 信任分  100/100  极度纯净
 GUI 里「Codex 环境」按钮（和「全局 TUN 模式」「本地直连模式」并排在第 3 个），
 状态显示在按钮下面的小字（已配好 / 部分已配 / 未配置）；
 「工具」行里的 **Codex 指南（11 项）** 是全文入口。
-命令行：`--codex-status`（只读）/ `--codex-setup`（写入 + 重启 v2rayN + 校验）。
+工具行旁边的 **回滚 Codex** 可恢复最近一次设置前的快照。
+命令行：`--codex-status`（只读）/ `--codex-setup`（写入 + 重启 v2rayN + 校验）/ `--codex-undo`（恢复快照）。
 
 **能自动化的 5 项**：
 
 | 指南项 | 写进哪里 | 落到 config.json 的效果 |
 |---|---|---|
-| 3. 强制 TCP、远离 UDP | `CoreBasicItem.VeloBlockQuic = on` | `block-quic = on` |
+| 3. 避免不必要的 QUIC | `CoreBasicItem.VeloBlockQuic = auto` | `block-quic = auto` |
 | 4. TLS 指纹像浏览器 | `CoreBasicItem.DefFingerprint = chrome` | `velo-nodes.conf` 每条节点 `fingerprint="chrome"` |
 | 5. DNS 走代理（DoH） | `VeloDNSItem.SplitDnsEnabled = true` | `[DNS Server] foreign … via=proxy` + `[DNS Rule] FINAL,foreign` |
 | 6. 禁用 IPv6 | `TunModeItem.EnableIPv6Address = false` + `ClashUIItem.EnableIPv6 = false`；管理员时关物理网卡绑定 | `[Tun] ipv6 = block` |
@@ -167,10 +185,14 @@ GUI 里「Codex 环境」按钮（和「全局 TUN 模式」「本地直连模�
 只重启内核、**不重新生成 config.json**（所以改的字段不生效）。
 `--codex-setup` 会：停 v2rayN（非管理员用 `runas taskkill`）→ 写 guiNConfig →
 起 v2rayN → 等内核 → 校验 config.json 每项 → 管理员时关物理网卡 IPv6。
+设置前会保存 `guiNConfig.json.codex-before` 和物理 IPv6 状态，方便用 GUI 或 `--codex-undo` 恢复。
 
 **踩过的坑（写进注释了）**：把 `VeloDNSItem.Servers` 直接改成 DoH 的 URL →
 v2rayN 根本起不来内核。只开 `SplitDnsEnabled` 即可（它会自动生成 via=proxy 的
 `[DNS Server] foreign`）。
+
+QUIC 默认使用 `auto`。报告记录过强制 `on` 在切节点时造成 DNS/UDP 路径一起中断，
+因此优化后保留内核按节点能力判断，降低整网卡住的风险。
 
 **改不了的 3 项**（工具只提示）：出口要住宅/ISP IP、单 IP 并发 ≤ 5、路径要短。
 指南全文内置在程序里（`CodexDoc.cs`，点「Codex 指南（11 项）」弹出）。

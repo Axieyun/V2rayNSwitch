@@ -152,11 +152,11 @@ namespace V2rayNSwitch
                 // 标题嵌在左边框上
                 if (!string.IsNullOrEmpty(title))
                 {
-                    var sz = TextRenderer.MeasureText(title, Fonts.Small);
-                    var box = new Rectangle(Metrics.Padding, -1, sz.Width + 8, 16);
+                    var sz = TextRenderer.MeasureText(title, Fonts.Body);
+                    var box = new Rectangle(Metrics.Padding, -2, sz.Width + 10, 18);
                     using (var brush = new SolidBrush(Skin.Cur.Bg1))
                         g.FillRectangle(brush, box);
-                    TextRenderer.DrawText(g, title, Fonts.Small, box,
+                    TextRenderer.DrawText(g, title, Fonts.Body, box,
                         Skin.Cur.TextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
                 }
             };

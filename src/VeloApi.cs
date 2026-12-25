@@ -453,6 +453,32 @@ namespace V2rayNSwitch
             return res;
         }
 
+        /// <summary>
+        /// 让内核现场测**单个节点**的延迟。成功返回毫秒（>0），失败返回 -1。
+        ///
+        /// 用于「原节点恢复了吗」的判断（自动兜底切回）。
+        /// 注意：这个接口**不改当前选中**，只是让内核试着握手一次。
+        /// </summary>
+        public static int NodeDelay(string node, int timeoutMs)
+        {
+            if (string.IsNullOrEmpty(node)) return -1;
+            try
+            {
+                var url = Base + "/proxies/" + Uri.EscapeDataString(node)
+                        + "/delay?timeout=" + Math.Max(1000, timeoutMs)
+                        + "&url=" + Uri.EscapeDataString("http://cp.cloudflare.com/generate_204");
+                var s = Http("GET", url, null, Math.Max(6000, timeoutMs + 3000));
+                if (string.IsNullOrEmpty(s)) return -1;
+                var d = Util.ParseJson(s);
+                if (d == null) return -1;
+                object o;
+                if (!d.TryGetValue("delay", out o) || o == null) return -1;
+                int ms;
+                return int.TryParse("" + o, out ms) && ms > 0 ? ms : -1;
+            }
+            catch { return -1; }
+        }
+
         // ---------------------------------------------------------------
         // 模式
         // ---------------------------------------------------------------

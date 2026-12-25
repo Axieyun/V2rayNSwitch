@@ -300,7 +300,7 @@ namespace V2rayNSwitch
             Hide();
 
             if (_tray != null)
-                _tray.ShowBalloon("V2rayN 一键切换", "已最小化到托盘，双击图标恢复");
+                _tray.ShowBalloon("V2rayN 网络控制台", "已最小化到托盘，双击图标恢复");
         }
 
         void OnFormClosing(object sender, FormClosingEventArgs e)
@@ -380,7 +380,8 @@ namespace V2rayNSwitch
                 // 面板 / 分组
                 if (c is Panel)
                 {
-                    c.BackColor = t.Bg1;
+                    c.BackColor = string.Equals(c.Tag as string, "status-card", StringComparison.Ordinal)
+                        ? t.Bg2 : t.Bg1;
                     c.ForeColor = t.TextSecondary;
                 }
                 else if (c is Label)
@@ -516,6 +517,8 @@ namespace V2rayNSwitch
                 _cmbWebRtc.SelectedIndex = Core.WebRtcModeToIndex(Core.WebRtcSetting);
                 _cmbInterval.SelectedIndex = Math.Max(0, Math.Min(3, Core.WatchIntervalIndex));
                 _btnHideExit.Text = Core.HideExitIp ? "显示" : "隐藏";
+                if (_chkAutoHeal != null) _chkAutoHeal.Checked = Core.AutoHealEnabled;
+                if (_chkFallback != null) _chkFallback.Checked = Core.AutoFallbackNode;
             }
             catch { }
         }
@@ -680,6 +683,25 @@ namespace V2rayNSwitch
                 _statusLabel.ForeColor = elevated ? Skin.Cur.Success : Skin.Cur.Warning;
                 _btnElevate.Visible = !elevated;
 
+                if (_headerState != null)
+                {
+                    if (s.TunReadFailed || s.TunState == "(未知)")
+                    {
+                        _headerState.Text = "● 连接状态未知";
+                        _headerState.ForeColor = Skin.Cur.Warning;
+                    }
+                    else if (s.TunUp && s.TunConfigEnabled)
+                    {
+                        _headerState.Text = "● TUN 已连接  ·  " + (string.IsNullOrEmpty(s.ModeSummary) ? "代理模式" : s.ModeSummary);
+                        _headerState.ForeColor = Skin.Cur.Success;
+                    }
+                    else
+                    {
+                        _headerState.Text = "● 本地直连  ·  TUN 未启用";
+                        _headerState.ForeColor = Skin.Cur.TextMuted;
+                    }
+                }
+
                 if (withExit)
                 {
                     var _ignored = RefreshExitAsync();
@@ -759,7 +781,7 @@ namespace V2rayNSwitch
 
         async Task HeartbeatAsync()
         {
-            if (_beatBusy || _diagnosing || _switching) return;
+            if (_beatBusy || _diagnosing || _switching || _codexBusy) return;
             if (IsDisposed || Disposing) return;
             // 收在托盘时停跳：看不见的东西没必要每 4 秒读一次配置、每 12 秒发一次请求。
             // 恢复窗口时 VisibleChanged 会立刻补刷一次（见构造函数）。
@@ -889,6 +911,39 @@ namespace V2rayNSwitch
                 if (!string.IsNullOrEmpty(r.City)) who += " " + r.City;
                 Log("出口 IP 变化 → " + who + "（可能换了节点）", Skin.Cur.Info);
             }
+
+            // ---- 节点挂了自动兜底（h3/QUIC 在限 UDP 的网络会忽然不通）----
+            //
+            // 只看「探测是否成功」：!r.Ok 或 err != null 都算失败。
+            // 观察/切换都在后台线程做（VeloApi 会起 curl，不能卡 UI 线程）。
+            // 注意：手动指定国家时 r.Ok 恒为 true，不做兜底（用户明确想固定）。
+            if (Core.AutoFallbackNode && _lastMode == SwitchMode.Proxy
+                && !NodeScan.Running && string.IsNullOrEmpty(manual))
+            {
+                bool ok = r != null && r.Ok;
+                try
+                {
+                    var logs = new List<string>();
+                    await Task.Run(() =>
+                    {
+                        var cur = _statusCurrentNode();
+                        NodeFallback.Observe(ok, cur, m => { lock (logs) logs.Add(m); });
+                    });
+                    lock (logs) { foreach (var m in logs) Log(m, Skin.Cur.Warning); }
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>读当前选中节点名（给 NodeFallback 用；失败返回 ""）</summary>
+        string _statusCurrentNode()
+        {
+            try
+            {
+                var g = VeloApi.GetGroup("proxy");
+                return g != null ? (g.Now ?? "") : "";
+            }
+            catch { return ""; }
         }
 
         /// <summary>
@@ -1119,6 +1174,7 @@ namespace V2rayNSwitch
         // =====================================================================
         bool _switching;
         bool _diagnosing;
+        bool _codexBusy;
         SwitchMode? _confirmedMode;
 
         /// <summary>给测试覆盖用（DisplayTests 通过它注入假状态）。</summary>
@@ -1191,6 +1247,8 @@ namespace V2rayNSwitch
             // 记录用户意图 —— 自动修复靠这个判断该恢复到哪个模式。
             // 不能用当前配置状态判断（会死局，见 WatchTickAsync 的注释）。
             _lastMode = mode;
+            // 用户要切模式了 —— 之前自动兜底记的「原节点」可能已经不适用，清掉状态
+            NodeFallback.Reset();
 
             _switching = true;
             // 先把上一次的「切换成功/失败」标记清掉 ——
@@ -1501,7 +1559,8 @@ namespace V2rayNSwitch
                     fb.SubText = "已配好";
                     fb.SubColor = Color.FromArgb(200, 190, 255, 220);
                 }
-                else if (s.Fingerprint || s.BlockQuic || s.OpenAiRules || s.SplitDns)
+                else if (s.Fingerprint || s.BlockQuic || s.OpenAiRules || s.SplitDns
+                    || s.TunOn || s.Ipv6Off || s.MuxConcurrency >= 1)
                 {
                     fb.SubText = "部分已配 · 点击补全";
                     fb.SubColor = Color.FromArgb(220, 255, 226, 150);
@@ -1517,6 +1576,8 @@ namespace V2rayNSwitch
                 fb.SubText = "（读取失败）";
                 fb.SubColor = Color.FromArgb(200, 255, 180, 180);
             }
+            if (_btnCodexUndo != null)
+                _btnCodexUndo.Enabled = CodexEnv.HasUndoSnapshot() && !_switching && !_diagnosing && !_codexBusy;
         }
 
         /// <summary>
@@ -1527,7 +1588,7 @@ namespace V2rayNSwitch
         /// </summary>
         async Task RunCodexSetupAsync()
         {
-            if (_switching || _diagnosing || !_btnDnsLeak.Enabled)
+            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled)
             {
                 LogWarn("已有切换或检测在运行，请稍后再试。");
                 return;
@@ -1536,14 +1597,15 @@ namespace V2rayNSwitch
             var r = MessageBox.Show(
                 "一键设置 Codex 使用环境会：\n\n" +
                 "  · 停掉 v2rayN 再重新启动（会断当前连接几秒）\n" +
-                "  · 写 TLS 指纹 chrome / 拦 QUIC / OpenAI 分流 / 分路 DNS / 禁 IPv6\n" +
+                "  · 写 TLS 指纹 chrome / QUIC auto / OpenAI 分流 / 分路 DNS / 禁 IPv6\n" +
                 "  · 以管理员身份运行时，顺手关掉物理网卡的 IPv6\n\n" +
+                "会先保存一次可回滚快照，之后可点「回滚 Codex」。\n" +
                 "不会改节点订阅、不改你选的节点。\n" +
                 "继续吗？",
                 "一键设置 Codex 环境", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (r != DialogResult.Yes) return;
 
-            _btnCodexSetup.Enabled = false;
+            SetCodexBusy(true);
             _btnCodexSetup.Text = "设置中…";
             Log("", Skin.Cur.TextMuted);
             try
@@ -1572,9 +1634,76 @@ namespace V2rayNSwitch
             }
             finally
             {
-                _btnCodexSetup.Enabled = true;
+                SetCodexBusy(false);
                 _btnCodexSetup.Text = "Codex 环境";
+                RefreshCodexLabel();
             }
+        }
+
+        /// <summary>回滚最近一次 Codex 环境设置，恢复配置和物理 IPv6 快照。</summary>
+        async Task RunCodexUndoAsync()
+        {
+            if (_switching || _diagnosing || _codexBusy || !_btnDnsLeak.Enabled)
+            {
+                LogWarn("已有切换或检测在运行，请稍后再试。");
+                return;
+            }
+            if (!CodexEnv.HasUndoSnapshot())
+            {
+                LogWarn("没有 Codex 回滚快照。先成功运行一次「Codex 环境」设置。");
+                RefreshCodexLabel();
+                return;
+            }
+
+            var r = MessageBox.Show(
+                "这会恢复最近一次 Codex 设置前的 guiNConfig 和物理 IPv6 状态，\n" +
+                "并重启 v2rayN（当前连接会中断几秒）。继续吗？",
+                "回滚 Codex 环境", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r != DialogResult.Yes) return;
+
+            SetCodexBusy(true);
+            Log("", Skin.Cur.TextMuted);
+            try
+            {
+                bool ok = false;
+                await Task.Run(delegate
+                {
+                    ok = CodexEnv.Undo(delegate(string m)
+                    {
+                        Log("  " + m, Skin.Cur.TextSecondary);
+                    });
+                });
+
+                try { Core.Initialize(); } catch { }
+                await RefreshStatusAsync(false);
+                RefreshIpv6Label();
+                RefreshCodexLabel();
+                if (ok) LogOk("Codex 环境已回滚");
+                else LogWarn("Codex 环境回滚未完全验证 —— 看上面的日志");
+            }
+            catch (Exception ex)
+            {
+                LogErr("回滚 Codex 环境失败: " + ex.Message);
+            }
+            finally
+            {
+                SetCodexBusy(false);
+                RefreshCodexLabel();
+            }
+        }
+
+        void SetCodexBusy(bool busy)
+        {
+            _codexBusy = busy;
+            if (_btnProxy != null) _btnProxy.Enabled = !busy;
+            if (_btnLocal != null) _btnLocal.Enabled = !busy;
+            if (_btnDnsLeak != null) _btnDnsLeak.Enabled = !busy;
+            if (_btnIpRisk != null) _btnIpRisk.Enabled = !busy;
+            if (_btnClaudeExit != null) _btnClaudeExit.Enabled = !busy;
+            if (_btnNodeScan != null) _btnNodeScan.Enabled = !busy;
+            if (_btnDiagnose != null) _btnDiagnose.Enabled = !busy;
+            if (_btnCodexSetup != null) _btnCodexSetup.Enabled = !busy;
+            if (_btnCodexUndo != null) _btnCodexUndo.Enabled = !busy;
         }
 
         async Task RunIpRiskAsync()
@@ -1865,9 +1994,9 @@ namespace V2rayNSwitch
                     LogWarn("      手动重启一次内核（托盘右键 → 重启服务），再跑一次体检即可。");
                 }
 
-                Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("节点", 26) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 12) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + "出口属性",
+                Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("节点", 26) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 12) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + Util.PadVisual("协议", 8) + "出口属性",
                     Skin.Cur.TextMuted);
-                Log("  " + new string('-', 89), Skin.Cur.Bg4);
+                Log("  " + new string('-', 97), Skin.Cur.Bg4);
                 int i = 0;
                 foreach (var row in result.Ranked)
                 {
@@ -1876,7 +2005,8 @@ namespace V2rayNSwitch
                         : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
                     Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 26) + Util.PadVisual(row.Ip, 17) +
                         Util.PadVisual(row.LocText(), 12) + Util.PadVisual(row.TrustCell(), 6) +
-                        Util.PadVisual(row.HumanCell(), 5) + row.AttrText(), color);
+                        Util.PadVisual(row.HumanCell(), 5) + Util.PadVisual(row.TransportCell(), 8) +
+                        row.AttrText(), color);
                 }
 
                 var failed = result.Rows.Where(x => !x.Ok).ToList();
@@ -1993,9 +2123,9 @@ namespace V2rayNSwitch
             var result = NodeScan.FromRows(_recRows);
 
             int i = 0;
-            Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("记录", 8) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 11) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + "出口属性",
+            Log("  " + Util.PadVisual("#", 3) + Util.PadVisual("记录", 8) + Util.PadVisual("出口 IP", 17) + Util.PadVisual("地区", 11) + Util.PadVisual("信誉", 6) + Util.PadVisual("人机", 5) + Util.PadVisual("协议", 8) + "出口属性",
                 Skin.Cur.TextMuted);
-            Log("  " + new string('-', 81), Skin.Cur.Bg4);
+            Log("  " + new string('-', 89), Skin.Cur.Bg4);
             foreach (var row in result.Ranked)
             {
                 i++;
@@ -2003,7 +2133,8 @@ namespace V2rayNSwitch
                     : (row.Level == 1 ? Skin.Cur.Warning : Skin.Cur.Success);
                 Log("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(row.Node, 8) + Util.PadVisual(row.Ip, 17) +
                     Util.PadVisual(row.LocText(), 11) + Util.PadVisual(row.TrustCell(), 6) +
-                    Util.PadVisual(row.HumanCell(), 5) + row.AttrText(), color);
+                    Util.PadVisual(row.HumanCell(), 5) + Util.PadVisual(row.TransportCell(), 8) +
+                    row.AttrText(), color);
             }
 
             Log("", Skin.Cur.TextMuted);

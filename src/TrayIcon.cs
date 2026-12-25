@@ -39,7 +39,7 @@ namespace V2rayNSwitch
             _icon = new NotifyIcon
             {
                 Icon = BuildIcon(),
-                Text = "V2rayN 一键切换",
+                Text = "V2rayN 网络控制台",
                 Visible = true,
             };
 
@@ -198,7 +198,7 @@ namespace V2rayNSwitch
             {
                 if (_icon != null)
                 {
-                    var text = "V2rayN 一键切换";
+                    var text = "V2rayN 网络控制台";
                     if (!string.IsNullOrEmpty(statusText))
                         text = text + "\n" + statusText;
                     // NotifyIcon.Text 上限 127 字符

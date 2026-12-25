@@ -211,6 +211,46 @@ namespace V2rayNSwitch
             Global,         // 注册表全局禁用（需重启）
         }
 
+        /// <summary>保存物理网卡的 IPv6 绑定状态，供可逆的环境设置使用。</summary>
+        public static Dictionary<string, bool> CapturePhysicalBindings()
+        {
+            var result = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var bindings = ReadBindings();
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback || IsTunLike(ni)) continue;
+                    bool enabled;
+                    result[ni.Name] = bindings.TryGetValue(ni.Name, out enabled) ? enabled : true;
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        /// <summary>按快照恢复物理网卡的 IPv6 绑定状态。</summary>
+        public static List<string> RestorePhysicalBindings(IDictionary<string, bool> snapshot, Action<string> log)
+        {
+            var results = new List<string>();
+            if (snapshot == null || snapshot.Count == 0)
+            {
+                results.Add("没有物理网卡 IPv6 快照");
+                return results;
+            }
+
+            foreach (var pair in snapshot)
+            {
+                var ok = SetBinding(pair.Key, pair.Value);
+                var state = pair.Value ? "开启" : "关闭";
+                results.Add((ok ? "OK  " : "X   ") + pair.Key + " → " + state);
+                if (log != null) log("  " + (ok ? "恢复" : "失败") + "  " + pair.Key + " → " + state);
+            }
+
+            Core.RunHiddenOut("ipconfig.exe", "/flushdns", 8000);
+            return results;
+        }
+
         /// <summary>
         /// 关闭 IPv6。返回每个网卡的结果。
         /// </summary>

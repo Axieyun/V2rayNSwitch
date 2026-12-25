@@ -60,6 +60,8 @@ namespace V2rayNSwitch
             public int Trust = -1;
             /// <summary>人机流量：人类访客占比（0..100，-1 = 无数据）</summary>
             public double Human = -1;
+            /// <summary>传输方式：h3 = QUIC/UDP，h2 / TCP = TCP（"" = 未知）</summary>
+            public string Transport = "";
         }
 
         public class Report
@@ -179,6 +181,7 @@ namespace V2rayNSwitch
                     sb.Append("\"google\":").Append(row.Google).Append(",");
                     sb.Append("\"trust\":").Append(row.TrustScore).Append(",");
                     sb.Append("\"human\":").Append(row.Local != null ? row.Local.HumanRatio.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) : "-1").Append(",");
+                    sb.Append("\"transport\":").Append(J(row.Transport)).Append(",");
                     sb.Append("\"attr\":").Append(J(row.AttrText())).Append(",");
                     sb.Append("\"note\":").Append(J(row.Note));
                     sb.Append("}");
@@ -246,6 +249,7 @@ namespace V2rayNSwitch
                         row.Level = V2Config.GetInt(rd, "level", -1);
                         row.Google = V2Config.GetInt(rd, "google", 0);
                         row.Trust = V2Config.GetInt(rd, "trust", -1);
+                        row.Transport = V2Config.GetStr(rd, "transport", "");
                         {
                             var hv = V2Config.GetStr(rd, "human", "");
                             double hv2;
@@ -318,14 +322,16 @@ namespace V2rayNSwitch
                 sb.AppendLine("  当时节点  " + rep.Original);
             sb.AppendLine();
 
-            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  信誉  人机  出口属性");
-            sb.AppendLine("  " + new string('-', 112));
+            sb.AppendLine("  #  节点                    出口 IP          地区       延迟    Google  信誉  人机  协议     出口属性");
+            sb.AppendLine("  " + new string('-', 120));
 
             int i = 0;
             foreach (var row in rep.Rows)
             {
                 i++;
                 var loc = (row.Cc + (string.IsNullOrEmpty(row.City) ? "" : " " + row.City)).Trim();
+                var tr = row.Transport ?? "";
+                if (tr.ToLowerInvariant() == "h3") tr = "h3/udp";
                 // 地区列留 12 格（Fit 到 11 格后 Pad 到 12 → 永远至少 1 格空隙，
                 // 否则 "HK Tseung …41ms" 会粘在一起）
                 sb.AppendLine("  " + Util.PadVisual(i.ToString(), 3) + Util.PadVisual(Util.Shorten(row.Node, 22), 24) +
@@ -334,6 +340,7 @@ namespace V2rayNSwitch
                               Util.PadVisual(row.Google == 1 ? "通" : row.Google == 2 ? "★拦" : "?", 9) +
                               Util.PadVisual(row.Trust >= 0 ? row.Trust.ToString() : "—", 6) +
                               Util.PadVisual(row.Human >= 0 ? row.Human.ToString("0") + "%" : "—", 5) +
+                              Util.PadVisual(string.IsNullOrEmpty(tr) ? "—" : tr, 8) +
                               row.Attr);
             }
 
