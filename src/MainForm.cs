@@ -86,6 +86,17 @@ namespace V2rayNSwitch
             // 持久化 rule 的专用定时器：独立于窗口可见性（收在托盘也继续管）。
             StartRuleEnforceTimer();
 
+            // AI 拦截规则：如果设置里启用，启动时把 REJECT 规则同步进路由表（gui + bin + 热重载）。
+            if (Core.AiBlockEnabled)
+            {
+                try
+                {
+                    bool applied = await Task.Run(() => CodexEnv.SyncAiBlockRules(m => Log("  " + m, Skin.Cur.TextMuted)));
+                    if (!applied) LogWarn("AI 拦截规则未完全生效（见上方说明）");
+                }
+                catch { }
+            }
+
             await CheckForUpdatesAsync();
 
             // ---- 上次体检报告提醒 ----
@@ -316,8 +327,8 @@ namespace V2rayNSwitch
 
             Hide();
 
-            if (_tray != null)
-                _tray.ShowBalloon("V2rayN 网络控制台", "已最小化到托盘，双击图标恢复");
+            // 关掉右下角托盘弹窗：静默收进托盘，不再弹气泡（用户明确要求去掉）。
+            // 想恢复窗口就双击托盘图标。
         }
 
         void OnFormClosing(object sender, FormClosingEventArgs e)
@@ -545,6 +556,8 @@ namespace V2rayNSwitch
                 if (_chkAutoHeal != null) _chkAutoHeal.Checked = Core.AutoHealEnabled;
                 if (_chkFallback != null) _chkFallback.Checked = Core.AutoFallbackNode;
                 if (_chkRulePersist != null) _chkRulePersist.Checked = Core.RuleModePersistent;
+                if (_chkAiBlock != null) _chkAiBlock.Checked = Core.AiBlockEnabled;
+                if (_chkAiWatch != null) _chkAiWatch.Checked = Core.AiWatchEnabled;
             }
             catch { }
             finally { _uiSyncing = false; }
@@ -797,6 +810,12 @@ namespace V2rayNSwitch
         /// <summary>上一次成功读到的出口 IP，用来判断「换节点了」</summary>
         string _lastExitKey;
 
+        /// <summary>
+        /// 上一次心跳看到的 selector 节点。用户直接在 v2rayN GUI 里换节点时，
+        /// 运行态变化会触发旧链路清理，避免必须重启才能让已有连接换线。
+        /// </summary>
+        string _lastObservedNode;
+
         /// <summary>持久化 rule 巡检节流：上次尝试 PATCH mode=rule 的时间</summary>
         DateTime _lastRuleEnforce = DateTime.MinValue;
 
@@ -914,13 +933,45 @@ namespace V2rayNSwitch
             }
             if (AiWatch.TotalHits > 0)
             {
-                _lblAiWatch.Text = "已监控 · 发现 " + AiWatch.TotalHits + " 次国内访问 · 最近 " + AiWatch.LastHitTime;
+                _lblAiWatch.Text = "已监控 · 发现 " + AiWatch.TotalHits + " 次国内访问 · 最近 " + AiWatch.LastHitTime
+                    + (Core.AiBlockEnabled ? " · 已在路由层拦截" : "");
                 _lblAiWatch.ForeColor = Skin.Cur.Warning;
             }
             else
             {
-                _lblAiWatch.Text = "已监控（每 2 秒扫一次）· 暂未发现 AI 进程访问国内站点";
+                _lblAiWatch.Text = "已监控（每 2 秒扫一次）· 暂未发现 AI 进程访问国内站点"
+                    + (Core.AiBlockEnabled ? " · 拦截已启用" : "");
                 _lblAiWatch.ForeColor = Skin.Cur.Success;
+            }
+        }
+
+        bool _aiBlockApplying;
+
+        /// <summary>把 AI 拦截规则（REJECT）写进路由表并热重载内核（或者关闭时移除）。</summary>
+        async Task ApplyAiBlockRulesAsync()
+        {
+            if (_aiBlockApplying) return;
+            _aiBlockApplying = true;
+            try
+            {
+                Log("", Skin.Cur.TextMuted);
+                Log("=== " + (Core.AiBlockEnabled ? "启用" : "关闭") + " AI 拦截规则 ===", Skin.Cur.Info);
+                bool ok = await Task.Run(() => CodexEnv.SyncAiBlockRules(m => Log("  " + m, Skin.Cur.TextMuted)));
+                if (IsDisposed || Disposing) return;
+                if (ok)
+                    LogOk(Core.AiBlockEnabled
+                        ? "AI 拦截规则已生效：AI 进程访问国内站点（GEOIP,CN / .cn）一律 REJECT；不影响浏览器/系统进程"
+                        : "AI 拦截规则已移除：AI 进程恢复正常访问");
+                else
+                    LogWarn("AI 拦截规则部分未生效，详见上方日志");
+            }
+            catch (Exception ex)
+            {
+                LogErr("应用 AI 拦截规则失败: " + ex.Message);
+            }
+            finally
+            {
+                _aiBlockApplying = false;
             }
         }
 
@@ -978,6 +1029,10 @@ namespace V2rayNSwitch
                 await RefreshStatusAsync(false);
                 RefreshCodexLabel();
 
+                // 处理用户在 v2rayN 界面里的手动换节点。只清理切换前节点的
+                // 已建立连接，新的请求会在当前 selector 上重新建链。
+                await ObserveNodeChangeAsync();
+
                 // 持久化 rule 不在这里做 —— 心跳有「托盘/最小化就停」的限制，
                 // 用户要的是「V2rayNSwitch.exe 在运行就保持 rule」，所以用独立的
                 // 5 秒定时器（StartRuleEnforceTimer）。心跳这拍只管刷状态和出口。
@@ -990,6 +1045,30 @@ namespace V2rayNSwitch
             }
             catch { }
             finally { _beatBusy = false; }
+        }
+
+        async Task ObserveNodeChangeAsync()
+        {
+            if (NodeScan.Running) return;
+            string current = "";
+            try { current = await Task.Run(() => _statusCurrentNode()); }
+            catch { }
+            if (string.IsNullOrEmpty(current)) return;
+
+            if (string.IsNullOrEmpty(_lastObservedNode))
+            {
+                _lastObservedNode = current;
+                return;
+            }
+            if (string.Equals(_lastObservedNode, current, StringComparison.OrdinalIgnoreCase)) return;
+
+            var old = _lastObservedNode;
+            _lastObservedNode = current;
+            int closed = 0;
+            try { closed = await Task.Run(() => VeloApi.CloseConnectionsUsingNode(old)); }
+            catch { }
+            Log("检测到 v2rayN 已切换节点：" + old + " → " + current
+                + "。已关闭旧链路 " + closed + " 条，不重启 v2rayN。", Skin.Cur.Info);
         }
 
         /// <summary>
@@ -1812,7 +1891,7 @@ namespace V2rayNSwitch
                 RefreshIpv6Label();
                 RefreshCodexLabel();
 
-                if (ok) LogOk("Codex 环境已无重启应用（可点「Codex 11项检测」验证全部 11 项）");
+                if (ok) LogOk("Codex 环境已无重启应用（可点「Codex 12项检测」验证全部 12 项，含 Meta/Muse 地区）");
                 else LogWarn("Codex 环境未完全达标 —— 看上面的日志");
             }
             catch (Exception ex)
@@ -1880,7 +1959,7 @@ namespace V2rayNSwitch
             }
         }
 
-        /// <summary>运行《Codex 稳定使用指南》11 项全项实测体检（只读，不重启 v2rayN）。</summary>
+        /// <summary>运行《Codex 稳定使用指南》11 项加 Meta/Muse 地区检测（只读，不重启 v2rayN）。</summary>
         async Task RunCodexCheckAsync()
         {
             if (_switching || _diagnosing || _codexBusy || NodeScan.Running || (_btnCodexCheck != null && !_btnCodexCheck.Enabled))
@@ -1895,14 +1974,14 @@ namespace V2rayNSwitch
                 _btnCodexCheck.Text = "检测中…";
             }
             Log("", Skin.Cur.TextMuted);
-            Log("开始 Codex 11 项完整环境体检（只读，不重启 v2rayN）…", Skin.Cur.Info);
+            Log("开始 Codex 12 项完整环境体检（含 Meta/Muse 注册地区，只读，不重启 v2rayN）…", Skin.Cur.Info);
             try
             {
                 var rep = await Task.Run(() => CodexCheck.Run(m => Log("  " + m, Skin.Cur.TextMuted)));
                 if (IsDisposed || Disposing) return;
 
                 Log("", Skin.Cur.TextMuted);
-                Log("Codex 11 项体检结果  " + rep.CheckedAt.ToString("HH:mm:ss")
+                Log("Codex 12 项体检结果  " + rep.CheckedAt.ToString("HH:mm:ss")
                     + "  （" + rep.PassCount + " 通过 · " + rep.WarnCount + " 提醒 · " + rep.FailCount + " 异常）",
                     rep.FailCount > 0 ? Skin.Cur.Danger : (rep.WarnCount > 0 ? Skin.Cur.Warning : Skin.Cur.Success));
                 if (!string.IsNullOrEmpty(rep.CurrentNode))
@@ -1929,7 +2008,7 @@ namespace V2rayNSwitch
                 }
 
                 if (rep.FailCount == 0 && rep.WarnCount == 0)
-                    LogOk("全部 11 项 Codex 环境指标均通过");
+                    LogOk("全部 12 项 Codex 环境指标均通过");
                 else if (rep.FailCount == 0)
                     LogWarn("无阻断异常，有 " + rep.WarnCount + " 项可优化提醒");
                 else
@@ -1937,13 +2016,13 @@ namespace V2rayNSwitch
             }
             catch (Exception ex)
             {
-                LogErr("Codex 11 项体检失败: " + ex.Message);
+                LogErr("Codex 12 项体检失败: " + ex.Message);
             }
             finally
             {
                 if (!IsDisposed && !Disposing && _btnCodexCheck != null)
                 {
-                    _btnCodexCheck.Text = "Codex 11项检测";
+                    _btnCodexCheck.Text = "Codex 12项检测";
                     _btnCodexCheck.Enabled = !_switching && !_diagnosing && !_codexBusy;
                 }
             }

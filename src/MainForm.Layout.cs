@@ -28,6 +28,7 @@ namespace V2rayNSwitch
         Button _btnRuleMode;
         Button _btnLocGuard;
         CheckBox _chkAiWatch;
+        CheckBox _chkAiBlock;
         Label _lblAiWatch;
         FlatButton _btnCodexSetup;
         Label _lblV6;
@@ -555,7 +556,8 @@ namespace V2rayNSwitch
             // 原来它单独占一横排（在 IPv6 下面），既占高度又不像主操作。
             // 挪过来和两个模式按钮并排：一键把「Codex 稳定使用指南」里能自动化的项
             // 写进 v2rayN（TLS 指纹 chrome / 拦 QUIC / OpenAI 分流 / 分路 DNS / 禁 IPv6），
-            // 会停一下 v2rayN 再拉起来（改 guiNConfig 后只有完整重启才会重新生成 config.json）。
+            // 通过 velocore 控制接口热应用配置，不停止或重启 v2rayN；内核启动期字段
+            // 同步写入 config.json，留给下次自然启动接管。
             // 状态用按钮下面那行小字显示（FlatButton 的 SubText）。
             _btnCodexSetup = new FlatButton(
                 Color.FromArgb(122, 86, 182), Color.FromArgb(140, 104, 204), Color.FromArgb(96, 66, 150))
@@ -792,13 +794,13 @@ namespace V2rayNSwitch
             _btnNodeScan.Click += (s, e) => ToggleNodeScan();
             sec.Controls.Add(_btnNodeScan);
 
-            _btnCodexCheck = UI.Button("Codex 11项检测", Metrics.Padding + 482, probeY, 112, 24);
+            _btnCodexCheck = UI.Button("Codex 12项检测", Metrics.Padding + 482, probeY, 112, 24);
             _btnCodexCheck.BackColor = Color.FromArgb(52, 40, 74);
             _btnCodexCheck.ForeColor = Color.FromArgb(210, 188, 255);
             _btnCodexCheck.Click += async (s, e) => await RunCodexCheckAsync();
             sec.Controls.Add(_btnCodexCheck);
 
-            var lblProbe = Hint("住宅/机房 · DNS · Claude · Codex 11项",
+            var lblProbe = Hint("住宅/机房 · DNS · Claude · Meta/Muse · Codex 12项",
                 Metrics.Padding + 600, probeY + 4, 240);
             sec.Controls.Add(lblProbe);
 
@@ -916,7 +918,18 @@ namespace V2rayNSwitch
                 UpdateAiWatchLabel();
             };
             sec.Controls.Add(_chkAiWatch);
-            _lblAiWatch = Hint("未开启", Metrics.Padding + 292, aiY + 4, 520);
+            _chkAiBlock = UI.Check("拦截（命中即 REJECT）", Metrics.Padding + 292, aiY, 190);
+            _chkAiBlock.Checked = Core.AiBlockEnabled;
+            _chkAiBlock.CheckedChanged += async (s, e) =>
+            {
+                if (_uiSyncing) return;
+                Core.AiBlockEnabled = _chkAiBlock.Checked;
+                Core.SaveSettings();
+                await ApplyAiBlockRulesAsync();
+                UpdateAiWatchLabel();
+            };
+            sec.Controls.Add(_chkAiBlock);
+            _lblAiWatch = Hint("未开启", Metrics.Padding + 500, aiY + 4, 420);
             sec.Controls.Add(_lblAiWatch);
 
             // 操作区高度已由 Metrics.ActionSectionH 统一给，这里不再二次改尺寸。

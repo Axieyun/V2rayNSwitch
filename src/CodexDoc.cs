@@ -4,18 +4,18 @@ using System.Windows.Forms;
 namespace V2rayNSwitch
 {
     /// <summary>
-    /// 《Codex 稳定使用指南：11 项关键配置》—— 内置文档，不依赖外部文件。
+    /// 《Codex 稳定使用指南：11 项关键配置》加 Meta/Muse 第 12 项—— 内置文档，不依赖外部文件。
     ///
     /// 内容整理自 ip.net.coffee/gpt/codex.html 和同站 /gpt/site.html，
     /// 并结合本项目实测（2026-12-24）标注哪些能一键设、哪些只能自己看。
     /// </summary>
     internal static class CodexDoc
     {
-        public const string Title = "Codex 稳定使用指南（11 项）";
+        public const string Title = "Codex 稳定使用指南（11 项 + Meta/Muse）";
 
         public static readonly string Content = @"
 ══════════════════════════════════════════════════════════════
-      Codex 稳定使用指南：11 项关键配置
+      Codex 稳定使用指南：11 项关键配置 + Meta/Muse 支持地区与账号状态边界检测
 ══════════════════════════════════════════════════════════════
 
   （整理自 ip.net.coffee《Codex 稳定使用指南》+《域名分流规则大全》，
@@ -57,7 +57,7 @@ namespace V2rayNSwitch
 
   → 一键设置：VeloBlockQuic = auto → config.json 的 block-quic = auto
     + 管理员权限时同步写入浏览器 WebRTC 防 UDP 泄露策略（disable_non_proxied_udp）
-  → 11 项检测：自动检查当前节点协议（h2/TCP vs h3/QUIC/UDP）与 WebRTC 状态。
+  → 12 项检测：自动检查当前节点协议（h2/TCP vs h3/QUIC/UDP）与 WebRTC 状态。
 
 
 ──────────────────────────────────────────────────────────────
@@ -104,7 +104,7 @@ namespace V2rayNSwitch
 
   不要和别的服务混，「智能分流」会把 ChatGPT 分到别的出口。
 
-  → 一键设置：VeloRoutingRules 最前面插入 21 条 OpenAI 域名规则
+  → 一键设置：VeloRoutingRules 最前面插入 112 条 AI 域名规则
     （对齐 v2fly geosite:openai）：
       · 核心：openai.com / chatgpt.com / chat.com / sora.com
               oaistatic.com / oaiusercontent.com / crixet.com
@@ -133,7 +133,7 @@ namespace V2rayNSwitch
   单 IP 并发 ≤ 30 个；要更多就换多个出口 IP 分散。
   同时跑太多 Codex 任务 → 限速。
 
-  → 11 项检测：实时读取内核 /connections，统计当前 OpenAI/Codex
+  → 12 项检测：实时读取内核 /connections，统计当前 OpenAI/Codex
     活跃连接数，超过 30 条即给出限速预警。
 
 
@@ -144,8 +144,22 @@ namespace V2rayNSwitch
   亚洲 → 亚洲 延迟最低；亚洲 → 北美西海岸 可接受；
   亚洲 → 欧洲 → 北美 绕路严重。
 
-  → 11 项检测：按出口国家自动评级（亚洲最优 / 北美次优 / 绕欧警告），
+  → 12 项检测：按出口国家自动评级（亚洲最优 / 北美次优 / 绕欧警告），
     实测 api.openai.com TLS 延迟，并结合本地「节点体检」推荐更优 TCP 节点。
+
+
+──────────────────────────────────────────────────────────────
+  Meta / Muse 支持地区与账号状态（第 12 项）
+──────────────────────────────────────────────────────────────
+
+  一键设置会把 muse.ai、meta.com、facebook.com、instagram.com 置于 AI 路由表，
+  保证注册页、Meta 登录和静态资源沿同一代理出口。
+  工具把 US / CA 作为可调整的网络支持地区集合，并实测 muse.ai 与 auth.meta.com。
+  这只能证明当前网络出口与登录端点可达。Meta 官方说明 Muse 仍在 limited testing，
+  可用性会随地区和账号变化。未提供登录态时，工具会明确报告“账号状态未知”，
+  不把支持地区错误写成“候选地区”，也不会把网络可达推断为账号已注册或已放行。
+  `--muse-candidate` 会从本地节点体检缓存筛选 TCP/h2 节点，切换后重新读取实际出口，
+  节点名称与实际 GeoIP 不一致时继续尝试。账号资格仍以 Meta 页面结果为准。
 
 
 ──────────────────────────────────────────────────────────────
@@ -156,20 +170,21 @@ namespace V2rayNSwitch
     · 点「Codex 环境」：保存完整回滚快照 → 写入 guiNConfig + config.json +
       velo-nodes.conf → 调 velocore 热重载 API 原地生效 → （管理员）应用
       WebRTC 防泄露 + 关物理网卡 IPv6。全程不停止、不重启 v2rayN，零断连。
-    · 点「Codex 11项检测」：只读实测全部 11 项（IP质量/24h稳定性/TCP协议/
+    · 点「Codex 12项检测」：只读实测全部 12 项（IP质量/24h稳定性/TCP协议/
       WebRTC/TLS指纹/DNS泄露/IPv6/api.openai.com三端点连通/规则置顶/复用/
-      活跃并发≤30/路径评级）。
+      活跃并发≤30/路径评级/Meta-Muse支持地区、账号状态边界与端点）。
     · 点「回滚 Codex」：无重启恢复配置、WebRTC 和物理 IPv6 快照。
 
   命令行：
     V2rayNSwitch.exe --codex-status    看配置、运行文件与 WebRTC 状态
-    V2rayNSwitch.exe --codex-check     跑完整 11 项实测体检（写 codex-check.txt）
+    V2rayNSwitch.exe --muse-candidate  切到并验证 Muse 支持地区出口（US/CA，不重启）
+    V2rayNSwitch.exe --codex-check     跑完整 12 项实测体检（写 codex-check.txt）
     V2rayNSwitch.exe --codex-setup     无重启一键热应用 Codex 环境
     V2rayNSwitch.exe --codex-undo      无重启回滚最近一次 Codex 设置
 
   用法说明：
     · 本工具不修改节点订阅、不改你在 v2rayN 里的节点选择，不重启 v2rayN。
-    · 路由表（21 条 OpenAI 规则）和节点 TLS 指纹通过内核 API 立即热生效；
+    · 路由表（112 条 AI 规则）和节点 TLS 指纹通过内核 API 立即热生效；
       若存在内核启动期字段（如 block-quic）变更，已安全落盘，将在下次自然重启时接管。
 
 ══════════════════════════════════════════════════════════════

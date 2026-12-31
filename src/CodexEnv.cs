@@ -237,7 +237,20 @@ namespace V2rayNSwitch
             "DOMAIN-SUFFIX,run.app,proxy",
         };
 
-        /// <summary>全部 AI 专用分流规则（置顶顺序：OpenAI → Claude → Gemini → Antigravity）</summary>
+        /// <summary>
+        /// Meta / Muse 注册与登录专用分流。Muse 的可用地区和账号资格会变化，
+        /// 这里只保证注册页面、Meta 登录和静态资源走同一条代理出口，地区是否
+        /// 处于支持地区集合由 CodexCheck 的实时检测单独判断。
+        /// </summary>
+        public static readonly string[] MetaMuseRules = new string[]
+        {
+            "DOMAIN-SUFFIX,muse.ai,proxy",
+            "DOMAIN-SUFFIX,meta.com,proxy",
+            "DOMAIN-SUFFIX,facebook.com,proxy",
+            "DOMAIN-SUFFIX,instagram.com,proxy",
+        };
+
+        /// <summary>全部 AI 专用分流规则（置顶顺序：OpenAI → Claude → Gemini → Antigravity → Meta/Muse）</summary>
         public static readonly string[] AiRules = BuildAiRules();
 
         static string[] BuildAiRules()
@@ -247,6 +260,55 @@ namespace V2rayNSwitch
             all.AddRange(ClaudeRules);
             all.AddRange(GeminiRules);
             all.AddRange(AntigravityRules);
+            all.AddRange(MetaMuseRules);
+            return all.ToArray();
+        }
+
+        /// <summary>
+        /// AI 进程的「禁止访问国内站点」规则：按进程名/路径 + (GEOIP,CN 或 .cn 域名) 命中 → REJECT。
+        ///
+        /// 进程名列表与 AiWatch.IsAiProcess 保持同一套 AI 软件：
+        ///   - language_server.exe 太通用，只匹配 Antigravity 安装目录下的路径（PROCESS-PATH-WILDCARD）；
+        ///   - 其余 AI 客户端直接用 PROCESS-NAME / PROCESS-NAME-WILDCARD。
+        /// 只拦 AI 进程，不影响浏览器 / curl / 系统进程。
+        /// </summary>
+        public static readonly string[] AiBlockRules = BuildAiBlockRules();
+
+        static string[] BuildAiBlockRules()
+        {
+            var all = new List<string>();
+            // 进程条件：(PROCESS-NAME,名字) / (PROCESS-PATH-WILDCARD,*路径*)
+            var procs = new string[]
+            {
+                "PROCESS-NAME,codex.exe",
+                "PROCESS-NAME,codex-computer-use-swift.exe",
+                "PROCESS-NAME,codex-windows-sandbox-service.exe",
+                "PROCESS-NAME,claude.exe",
+                "PROCESS-NAME,gemini.exe",
+                "PROCESS-NAME,antigravity.exe",
+                "PROCESS-NAME,chatgpt.exe",
+                "PROCESS-NAME,openai.exe",
+                "PROCESS-NAME-WILDCARD,*codex*.exe",
+                "PROCESS-NAME-WILDCARD,*claude*.exe",
+                "PROCESS-NAME-WILDCARD,*gemini*.exe",
+                "PROCESS-NAME-WILDCARD,*antigravity*.exe",
+                "PROCESS-NAME-WILDCARD,*chatgpt*.exe",
+                "PROCESS-NAME-WILDCARD,*openai*.exe",
+                "PROCESS-PATH-WILDCARD,*\\antigravity\\*",
+            };
+            // 国内条件：IP 归属 CN 或 .cn 域名
+            var doms = new string[]
+            {
+                "GEOIP,CN",
+                "DOMAIN-SUFFIX,cn",
+            };
+            for (int p = 0; p < procs.Length; p++)
+            {
+                for (int d = 0; d < doms.Length; d++)
+                {
+                    all.Add("AND,((" + procs[p] + "),(" + doms[d] + ")),REJECT");
+                }
+            }
             return all.ToArray();
         }
 
@@ -366,10 +428,11 @@ namespace V2rayNSwitch
         /// <summary>校验正在运行的 velocore 路由表（GET /rules）是否把 AI 专用规则（OpenAI/Claude/Gemini/Antigravity）放在最前面。</summary>
         public static bool LiveRulesHaveAiAtTop(List<VeloApi.RuleEntry> rules)
         {
-            if (rules == null || rules.Count < AiRules.Length) return false;
-            for (int i = 0; i < AiRules.Length; i++)
+            var top = ActiveTopRules();
+            if (rules == null || rules.Count < top.Length) return false;
+            for (int i = 0; i < top.Length; i++)
             {
-                var parts = AiRules[i].Split(',');
+                var parts = top[i].Split(',');
                 if (parts.Length < 3) continue;
                 var e = rules[i];
                 if (e == null) return false;
@@ -483,10 +546,20 @@ namespace V2rayNSwitch
                 || string.Equals(value, "block", StringComparison.OrdinalIgnoreCase);
         }
 
-        /// <summary>要求 AI 专用规则（OpenAI/Claude/Gemini/Antigravity）完整且连续地位于自定义规则最前面（忽略前导空行和 # 注释）。</summary>
+        /// <summary>置顶规则集合 = AI 分流 + （启用时）AI 拦截规则。</summary>
+        public static string[] ActiveTopRules()
+        {
+            var list = new List<string>();
+            list.AddRange(AiRules);
+            if (Core.AiBlockEnabled) list.AddRange(AiBlockRules);
+            return list.ToArray();
+        }
+
+        /// <summary>要求 AI 专用规则（+ 启用时的拦截规则）完整且连续地位于自定义规则最前面（忽略前导空行和 # 注释）。</summary>
         static bool HasAiRulesAtTop(string rules)
         {
             if (string.IsNullOrEmpty(rules)) return false;
+            var top = ActiveTopRules();
             var lines = rules.Replace("\r", "").Split('\n');
             int first = 0;
             while (first < lines.Length)
@@ -501,11 +574,11 @@ namespace V2rayNSwitch
             }
             if (first >= lines.Length) return false;
 
-            for (int i = 0; i < AiRules.Length; i++)
+            for (int i = 0; i < top.Length; i++)
             {
                 int at = first + i;
                 if (at >= lines.Length) return false;
-                if (!string.Equals(lines[at].Trim(), AiRules[i], StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(lines[at].Trim(), top[i], StringComparison.OrdinalIgnoreCase))
                     return false;
             }
             return true;
@@ -513,10 +586,13 @@ namespace V2rayNSwitch
 
         static string PutAiRulesFirst(string rules)
         {
-            var known = new HashSet<string>(AiRules, StringComparer.OrdinalIgnoreCase);
+            var top = ActiveTopRules();
+            var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < AiRules.Length; i++) known.Add(AiRules[i]);
+            for (int i = 0; i < AiBlockRules.Length; i++) known.Add(AiBlockRules[i]);
             var nl = (rules != null && rules.IndexOf("\r\n", StringComparison.Ordinal) >= 0) ? "\r\n" : "\n";
             var sb = new StringBuilder();
-            for (int i = 0; i < AiRules.Length; i++) sb.Append(AiRules[i]).Append(nl);
+            for (int i = 0; i < top.Length; i++) sb.Append(top[i]).Append(nl);
 
             var rawLines = (rules ?? "").Replace("\r", "").Split('\n');
             var rest = new List<string>();
@@ -724,6 +800,107 @@ namespace V2rayNSwitch
             var nb = new IniBlock { Header = header };
             blocks.Add(nb);
             return nb;
+        }
+
+        /// <summary>只重排 [Rule] 段：把 ActiveTopRules()（AI 分流 + 启用时的拦截）置顶，其余原样保留。</summary>
+        public static string PatchRuleSection(string content)
+        {
+            var src = content ?? "";
+            var nl = src.IndexOf("\r\n", StringComparison.Ordinal) >= 0 ? "\r\n" : "\n";
+            var blocks = ParseIniBlocks(src);
+            var rule = FindSection(blocks, "[Rule]");
+            if (rule == null) return src;
+            var ruleText = string.Join("\n", rule.Lines.ToArray());
+            if (!HasAiRulesAtTop(ruleText))
+            {
+                var rebuilt = PutAiRulesFirst(ruleText).Replace("\r", "").Split('\n');
+                rule.Lines.Clear();
+                for (int i = 0; i < rebuilt.Length; i++)
+                {
+                    if (i == rebuilt.Length - 1 && rebuilt[i].Length == 0) break;
+                    rule.Lines.Add(rebuilt[i]);
+                }
+            }
+            var sb = new StringBuilder(src.Length + 1024);
+            for (int b = 0; b < blocks.Count; b++)
+            {
+                var blk = blocks[b];
+                if (blk.Header.Length > 0)
+                {
+                    if (sb.Length > 0 && !sb.ToString().EndsWith(nl + nl, StringComparison.Ordinal))
+                        sb.Append(nl);
+                    sb.Append(blk.Header).Append(nl);
+                }
+                for (int i = 0; i < blk.Lines.Count; i++)
+                    sb.Append(blk.Lines[i]).Append(nl);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 把「AI 拦截规则」应用到 guiNConfig（持久化）+ binConfigs\config.json（运行配置）+ 热重载内核。
+        /// 不停止、不重启 v2rayN。返回是否全部成功。
+        /// </summary>
+        public static bool SyncAiBlockRules(Action<string> log)
+        {
+            if (log == null) log = delegate(string s) { };
+            try
+            {
+                if (V2Config.AppDir == null || string.IsNullOrEmpty(V2Config.GuiConfigPath))
+                {
+                    log("找不到 v2rayN 配置目录，无法应用 AI 拦截规则");
+                    return false;
+                }
+                // 1) guiNConfig：VeloRoutingRules 顶部置顶 AI 规则 + 拦截规则（或移除）
+                string werr;
+                bool wok = V2Config.WriteGui(delegate(Dictionary<string, object> raw)
+                {
+                    var basic = V2Config.EnsureDict(raw, "CoreBasicItem");
+                    var rules = V2Config.GetStr(basic, "VeloRoutingRules", "");
+                    basic["VeloRoutingRules"] = PutAiRulesFirst(rules);
+                }, out werr);
+                if (!wok)
+                {
+                    log("写 guiNConfig 失败: " + werr);
+                    return false;
+                }
+                // 2) binConfigs\config.json：只改 [Rule] 段
+                bool binOk = true;
+                if (!string.IsNullOrEmpty(V2Config.BinConfigPath) && File.Exists(V2Config.BinConfigPath))
+                {
+                    var orig = Util.ReadFile(V2Config.BinConfigPath);
+                    var next = PatchRuleSection(orig);
+                    if (!string.Equals(orig, next, StringComparison.Ordinal))
+                    {
+                        if (Util.WriteFileAtomic(V2Config.BinConfigPath, next))
+                        {
+                            log("✓ 已更新 binConfigs\\config.json 的 [Rule] 段（AI 拦截规则 " + (Core.AiBlockEnabled ? "已启用" : "已移除") + "）");
+                        }
+                        else
+                        {
+                            log("[!] 写 binConfigs\\config.json 失败");
+                            binOk = false;
+                        }
+                    }
+                }
+                // 3) 热重载内核（不重启 v2rayN）
+                if (VeloApi.Base.Length == 0 && !string.IsNullOrEmpty(V2Config.BinConfigPath))
+                    VeloApi.Discover(V2Config.BinConfigPath);
+                if (VeloApi.Alive())
+                {
+                    var res = VeloApi.ReloadConfig(V2Config.BinConfigPath);
+                    if (res.Ok) log("✓ 内核已热重载（AI 拦截规则即时生效，未重启 v2rayN）");
+                    else log("[!] 热重载失败: " + res.Error + "（配置已落盘，重启 v2rayN 后生效）");
+                    return res.Ok && binOk;
+                }
+                log("内核控制接口未响应；配置已落盘，下次启动生效");
+                return binOk;
+            }
+            catch (Exception ex)
+            {
+                log("应用 AI 拦截规则失败: " + ex.Message);
+                return false;
+            }
         }
 
         static string GetIniValueFromLines(List<string> lines, string keyName)
@@ -1341,14 +1518,15 @@ namespace V2rayNSwitch
                 }
                 else
                 {
-                    log("[!] 部分项未完全达标 —— 请看上方 ✗ 行，或点「Codex 11 项检测」做全项体检");
+                    log("[!] 部分项未完全达标 —— 请看上方 ✗ 行，或点「Codex 12 项检测」做全项体检");
                 }
 
                 log("");
-                log("  提示：点「Codex 11 项检测」或跑 --codex-check，可实时核验：");
+                log("  提示：点「Codex 12 项检测」或跑 --codex-check，可实时核验：");
                 log("   · 第 1/2 项：出口是否住宅/ISP IP + 24h 稳定性策略");
                 log("   · 第 3/5/6/7 项：TCP 协议 / DNS 泄露 / IPv6 / api.openai.com 三端点连通");
                 log("   · 第 10/11 项：当前 OpenAI 活跃并发（≤30）+ 路径评级与最优节点推荐");
+                log("   · 第 12 项：Meta/Muse 支持地区网络 + muse.ai / auth.meta.com 连通性 + 账号状态边界");
                 log("");
                 log("  改动前: " + before.Summary());
 

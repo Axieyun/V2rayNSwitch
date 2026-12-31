@@ -37,16 +37,34 @@ namespace V2rayNSwitch
             public string Id = "";
             public string Process = "";
             public string Path = "";
+            public int Pid;
+            public string Product = "";
             public string Host = "";
             public string Dest = "";
             public string Rule = "";
             public string RulePayload = "";
             public string Chains = "";
             public string Time = "";
+            public string RawProcess = "";
+            public string RawPath = "";
 
             public string Describe()
             {
-                var who = string.IsNullOrEmpty(Process) ? "AI 进程" : Process;
+                // 产品名（Antigravity / Codex / Claude / Gemini / ChatGPT）
+                var prod = Product;
+                if (string.IsNullOrEmpty(prod)) prod = DetectProduct(Process, Path);
+                var who = prod;
+                if (!string.IsNullOrEmpty(Process))
+                    who = (string.IsNullOrEmpty(who) ? "" : who + " / ") + Process;
+                if (Pid > 0) who += " (pid " + Pid + ")";
+                if (string.IsNullOrEmpty(who)) who = "AI 进程";
+                if (!string.IsNullOrEmpty(Path))
+                {
+                    var dir = Path;
+                    int slash = dir.LastIndexOf('\\');
+                    if (slash > 0) dir = dir.Substring(0, slash);
+                    who += " · " + dir;
+                }
                 var target = !string.IsNullOrEmpty(Host) ? Host : Dest;
                 var sb = who + " → " + target;
                 if (!string.IsNullOrEmpty(Rule) || !string.IsNullOrEmpty(RulePayload))
@@ -58,6 +76,28 @@ namespace V2rayNSwitch
                 }
                 return sb;
             }
+        }
+
+        /// <summary>把进程名/路径映射成可读的 AI 产品名。</summary>
+        public static string DetectProduct(string name, string path)
+        {
+            var n = (name ?? "").ToLowerInvariant();
+            var p = (path ?? "").ToLowerInvariant();
+            if (n.IndexOf("language_server", StringComparison.Ordinal) >= 0 && p.IndexOf("antigravity", StringComparison.Ordinal) >= 0)
+                return "Antigravity(language_server)";
+            if (n.IndexOf("antigravity", StringComparison.Ordinal) >= 0 || p.IndexOf("antigravity", StringComparison.Ordinal) >= 0)
+                return "Antigravity";
+            if (n.IndexOf("codex", StringComparison.Ordinal) >= 0 || p.IndexOf("codex", StringComparison.Ordinal) >= 0)
+                return "Codex";
+            if (n.IndexOf("claude", StringComparison.Ordinal) >= 0 || p.IndexOf("claude", StringComparison.Ordinal) >= 0)
+                return "Claude";
+            if (n.IndexOf("gemini", StringComparison.Ordinal) >= 0 || p.IndexOf("gemini", StringComparison.Ordinal) >= 0)
+                return "Gemini";
+            if (n.IndexOf("chatgpt", StringComparison.Ordinal) >= 0 || p.IndexOf("chatgpt", StringComparison.Ordinal) >= 0)
+                return "ChatGPT";
+            if (n.IndexOf("openai", StringComparison.Ordinal) >= 0 || p.IndexOf("openai", StringComparison.Ordinal) >= 0)
+                return "OpenAI";
+            return "";
         }
 
         public static void ResetStats()
@@ -136,12 +176,14 @@ namespace V2rayNSwitch
 
                     string name = c.Process ?? "";
                     string path = c.ProcessPath ?? "";
+                    int pid = 0;
                     if (pidMap != null && !string.IsNullOrEmpty(c.SourceIP) && !string.IsNullOrEmpty(c.SourcePort))
                     {
                         string key = c.SourceIP + ":" + c.SourcePort;
-                        int pid;
-                        if (pidMap.TryGetValue(key, out pid) && pid > 0)
+                        int found;
+                        if (pidMap.TryGetValue(key, out found) && found > 0)
                         {
+                            pid = found;
                             string[] info;
                             if (!procCache.TryGetValue(pid, out info))
                             {
@@ -172,12 +214,16 @@ namespace V2rayNSwitch
                         Id = id,
                         Process = name,
                         Path = path,
+                        Pid = pid,
+                        Product = DetectProduct(name, path),
                         Host = c.Host ?? "",
                         Dest = !string.IsNullOrEmpty(c.RemoteDestination) ? c.RemoteDestination : (c.DestinationIP ?? ""),
                         Rule = c.Rule ?? "",
                         RulePayload = c.RulePayload ?? "",
                         Chains = c.ChainsText ?? "",
                         Time = now,
+                        RawProcess = c.Process ?? "",
+                        RawPath = c.ProcessPath ?? "",
                     };
                     hits.Add(h);
                     TotalHits++;

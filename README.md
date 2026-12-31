@@ -72,9 +72,11 @@ V2rayNSwitch.exe --node-scan        节点体检：逐条实测，给出该用�
 V2rayNSwitch.exe --node-scan-last   看上次体检报告（不用重跑）
 V2rayNSwitch.exe --node-test        节点体检（旧名 / 同上）
 V2rayNSwitch.exe --claude-exit      探测 Claude 实际出口（含 IPv6）
-V2rayNSwitch.exe --codex-status     看 Codex 环境（TLS指纹/QUIC auto/OpenAI分流/分路DNS/禁IPv6）
-V2rayNSwitch.exe --codex-setup      一键设置 Codex 使用环境（会重启 v2rayN）
-V2rayNSwitch.exe --codex-undo       回滚最近一次 Codex 设置（会重启 v2rayN）
+V2rayNSwitch.exe --muse-candidate   切到并验证 Muse 支持地区网络（US/CA，不重启）
+V2rayNSwitch.exe --codex-status     看 Codex 环境（含 Meta/Muse 分流与运行同步）
+V2rayNSwitch.exe --codex-check      跑 Codex 12 项体检（含 Meta/Muse 支持地区与账号状态边界）
+V2rayNSwitch.exe --codex-setup      一键设置 Codex 使用环境（热重载，不重启 v2rayN）
+V2rayNSwitch.exe --codex-undo       回滚最近一次 Codex 设置（热重载，不重启 v2rayN）
 
 V2rayNSwitch.exe --dns-leak         检测 DNS 泄露
 V2rayNSwitch.exe --webrtc-test      检测 WebRTC 泄漏
@@ -167,9 +169,9 @@ Claude 信任分  100/100  极度纯净
 
 GUI 里「Codex 环境」按钮（和「全局 TUN 模式」「本地直连模式」并排在第 3 个），
 状态显示在按钮下面的小字（已配好 / 部分已配 / 未配置）；
-「工具」行里的 **Codex 指南（11 项）** 是全文入口。
+「工具」行里的 **Codex 指南（11 项）** 是原指南全文入口，实时体检按钮已扩展为 **Codex 12项检测**，包含 Meta/Muse 支持地区与账号状态边界。
 工具行旁边的 **回滚 Codex** 可恢复最近一次设置前的快照。
-命令行：`--codex-status`（只读）/ `--codex-setup`（写入 + 重启 v2rayN + 校验）/ `--codex-undo`（恢复快照）。
+命令行：`--codex-status`（只读）/ `--muse-candidate`（切换并验证 US/CA 支持地区出口）/ `--codex-setup`（热写入 + 热重载）/ `--codex-undo`（恢复快照）。
 
 **能自动化的 5 项**：
 
@@ -179,12 +181,11 @@ GUI 里「Codex 环境」按钮（和「全局 TUN 模式」「本地直连模�
 | 4. TLS 指纹像浏览器 | `CoreBasicItem.DefFingerprint = chrome` | `velo-nodes.conf` 每条节点 `fingerprint="chrome"` |
 | 5. DNS 走代理（DoH） | `VeloDNSItem.SplitDnsEnabled = true` | `[DNS Server] foreign … via=proxy` + `[DNS Rule] FINAL,foreign` |
 | 6. 禁用 IPv6 | `TunModeItem.EnableIPv6Address = false` + `ClashUIItem.EnableIPv6 = false`；管理员时关物理网卡绑定 | `[Tun] ipv6 = block` |
-| 7/8. OpenAI 单独分流、优先级最高 | `CoreBasicItem.VeloRoutingRules` 最前面插 21 条 `DOMAIN-SUFFIX/ DOMAIN` 规则（对齐 v2fly geosite:openai） | `[Rule]` 前 21 条就是 OpenAI 域名 |
+| 7/8. AI 单独分流、优先级最高 | `CoreBasicItem.VeloRoutingRules` 最前面插入 112 条 OpenAI / Claude / Gemini / Antigravity / Meta-Muse 规则 | `[Rule]` 前 112 条为 AI 域名 |
 
-**必须完整重启 v2rayN**（实测结论）：改完 `guiNConfig.json` 后点 v2rayN 的「重启服务」
-只重启内核、**不重新生成 config.json**（所以改的字段不生效）。
-`--codex-setup` 会：停 v2rayN（非管理员用 `runas taskkill`）→ 写 guiNConfig →
-起 v2rayN → 等内核 → 校验 config.json 每项 → 管理员时关物理网卡 IPv6。
+`--codex-setup` 会：写 guiNConfig → 同步 `binConfigs\config.json` 和节点指纹 →
+通过 velocore 控制接口热重载 → 校验运行配置。v2rayN 与 velocore 全程不停止、不重启，
+连接保持在线。`dns-rules`、`general.block-quic` 等内核启动期字段已落盘，留给下次自然启动接管。
 设置前会保存 `guiNConfig.json.codex-before` 和物理 IPv6 状态，方便用 GUI 或 `--codex-undo` 恢复。
 
 **踩过的坑（写进注释了）**：把 `VeloDNSItem.Servers` 直接改成 DoH 的 URL →
@@ -195,6 +196,8 @@ QUIC 默认使用 `auto`。报告记录过强制 `on` 在切节点时造成 DNS/
 因此优化后保留内核按节点能力判断，降低整网卡住的风险。
 
 **改不了的 3 项**（工具只提示）：出口要住宅/ISP IP、单 IP 并发 ≤ 30、路径要短。
+Meta/Muse 规则包含 `muse.ai`、`meta.com`、`facebook.com`、`instagram.com`，实时检测探测
+`muse.ai` 与 `auth.meta.com`。`US / CA` 是可调整的网络支持地区集合，账号资格仍以登录后的 Meta 页面结果为准。
 指南全文内置在程序里（`CodexDoc.cs`，点「Codex 指南（11 项）」弹出）。
 
 ---

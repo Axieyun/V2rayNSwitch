@@ -45,6 +45,9 @@ $origBin = Get-Field $tV2 'BinConfigPath'
 $origNodes = Get-Field $tV2 'NodesConfPath'
 
 try {
+    $tCore = $asm.GetType('V2rayNSwitch.Core', $true)
+    $origAiBlock = $tCore.GetField('AiBlockEnabled', $staticAll).GetValue($null)
+    Set-Field $tCore 'AiBlockEnabled' $false
     Set-Field $tV2 'AppDir' $tmpRoot
     Set-Field $tV2 'GuiConfigPath' $guiPath
     Set-Field $tV2 'BinConfigPath' $binPath

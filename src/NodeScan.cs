@@ -642,7 +642,7 @@ namespace V2rayNSwitch
                     try
                     {
                         string selErr;
-                        VeloApi.SelectNode(group, original, out selErr);
+                        VeloApi.SelectNodeAndWait(group, original, 5000, out selErr);
                         r.OriginalNode = original;
                     }
                     catch { }
@@ -716,7 +716,7 @@ namespace V2rayNSwitch
             if (delay.TryGetValue(node, out d)) row.DelayMs = d;
 
             string selErr;
-            if (!VeloApi.SelectNode(group, node, out selErr))
+            if (!VeloApi.SelectNodeAndWait(group, node, 5000, out selErr))
             {
                 row.Note = "切换失败";
                 return row;
@@ -730,7 +730,7 @@ namespace V2rayNSwitch
             {
                 if (Cancel) { row.Note = "已取消"; return row; }
                 if (!SleepCancelable(1500)) { row.Note = "已取消"; return row; }
-                VeloApi.SelectNode(group, node, out selErr);
+                VeloApi.SelectNodeAndWait(group, node, 5000, out selErr);
                 if (!SleepCancelable(500)) { row.Note = "已取消"; return row; }
                 try
                 {

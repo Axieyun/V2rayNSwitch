@@ -147,7 +147,8 @@ namespace V2rayNSwitch
             if (act == Act.TryFallback)
             {
                 // ---- 挑一条 TCP 备用节点（锁外，会发网络请求）----
-                string node = PickTcpNode(originalNode);
+                string selectorGroup = VeloApi.FindSelectorGroup("proxy");
+                string node = PickTcpNode(selectorGroup, originalNode);
                 if (node == null)
                 {
                     lock (_lock)
@@ -158,8 +159,8 @@ namespace V2rayNSwitch
                     return "出口连续 " + NeedFails + " 次探测失败，但找不到可用的 TCP 备用节点（h2 / mieru）";
                 }
 
-                string err;
-                if (!VeloApi.SelectNode("proxy", node, out err))
+                string err = "";
+                if (selectorGroup.Length == 0 || !VeloApi.SelectNodeAndWait(selectorGroup, node, out err))
                 {
                     lock (_lock)
                     {
@@ -204,7 +205,8 @@ namespace V2rayNSwitch
                 if (!go) return null;
 
                 string err;
-                if (VeloApi.SelectNode("proxy", originalNode, out err))
+                string selectorGroup = VeloApi.FindSelectorGroup("proxy");
+                if (selectorGroup.Length > 0 && VeloApi.SelectNodeAndWait(selectorGroup, originalNode, out err))
                 {
                     lock (_lock)
                     {
@@ -227,11 +229,11 @@ namespace V2rayNSwitch
         /// 挑一条 TCP 备用节点：不是 h3（UDP），且当前节点不是它；
         /// 并发实测一批候选（2.5 秒超时）里挑延迟最低的；都不通就返回 null。
         /// </summary>
-        static string PickTcpNode(string currentNode)
+        static string PickTcpNode(string selectorGroup, string currentNode)
         {
             try
             {
-                var g = VeloApi.GetGroup("proxy");
+                var g = VeloApi.GetGroup(selectorGroup);
                 if (g == null || g.All == null || g.All.Count == 0) return null;
 
                 var map = V2Config.ReadNodeTransports();

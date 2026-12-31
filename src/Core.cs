@@ -210,6 +210,13 @@ namespace V2rayNSwitch
         public static bool AiWatchEnabled = false;
 
         /// <summary>
+        /// 「拦截 AI 软件访问国内站点」开关（持久化到 settings.ini 的 ai_block_enabled，默认开）。
+        /// 开启后往路由表写入 AI 进程专项 REJECT 规则（PROCESS-NAME/PATH + GEOIP,CN 或 .cn），
+        /// 命中就拒绝连接；只拦 AI 进程，不影响浏览器/系统进程。
+        /// </summary>
+        public static bool AiBlockEnabled = true;
+
+        /// <summary>
         /// 改完配置后不重启 Clash（默认开）。
         ///
         /// ## 为什么默认改成 true
@@ -426,6 +433,8 @@ namespace V2rayNSwitch
                         RuleModePersistTarget = (v == "global") ? "global" : "rule";
                     else if (k == "ai_watch_enabled")
                         AiWatchEnabled = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                    else if (k == "ai_block_enabled")
+                        AiBlockEnabled = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                 }
             }
             catch { }
@@ -456,6 +465,7 @@ namespace V2rayNSwitch
                 sb.AppendLine("rule_mode_persistent=" + (RuleModePersistent ? "1" : "0"));
                 sb.AppendLine("rule_mode_persist_target=" + (RuleModePersistTarget == "global" ? "global" : "rule"));
                 sb.AppendLine("ai_watch_enabled=" + (AiWatchEnabled ? "1" : "0"));
+                sb.AppendLine("ai_block_enabled=" + (AiBlockEnabled ? "1" : "0"));
                 File.WriteAllText(p, sb.ToString(), new UTF8Encoding(false));
                 return true;
             }
@@ -1105,9 +1115,9 @@ namespace V2rayNSwitch
                 // 走系统代理（WinINET）：curl 默认**不读**注册表的 ProxyEnable/ProxyServer。
                 // TUN 关着、只有系统代理开着时，curl 直连会走本地 ISP（出口变中国大陆、
                 // DNS 探测 46 秒超时），误报「DNS 泄露」。这里显式把系统代理交给 curl。
-                var sysProxy = TryGetSystemProxy();
-                if (!string.IsNullOrEmpty(sysProxy))
-                    args.Append("--proxy ").Append(Util.QuoteArgument(sysProxy)).Append(' ');
+                var effectiveProxy = GetEffectiveHttpProxy();
+                if (!string.IsNullOrEmpty(effectiveProxy))
+                    args.Append("--proxy ").Append(Util.QuoteArgument(effectiveProxy)).Append(' ');
             }
             if (!string.IsNullOrEmpty(userAgent))
                 args.Append("-A ").Append(Util.QuoteArgument(userAgent.Replace("\"", "'"))).Append(' ');
@@ -1155,6 +1165,30 @@ namespace V2rayNSwitch
                 }
             }
             catch { return ""; }
+        }
+
+        /// <summary>
+        /// 返回探测请求应使用的 HTTP 代理。系统代理优先，系统代理关闭但
+        /// velocore TUN 已开启时，改用它的 mixed-port。部分 Windows 进程
+        /// （命令行工具、由任务启动的子进程）不会被 Velo TUN 捕获，继续
+        /// 直连会让出口和 HTTPS 检测全部误报失败。使用本地 mixed-port
+        /// 仍然不重启 v2rayN，也不会改变用户的系统代理开关。
+        /// </summary>
+        public static string GetEffectiveHttpProxy()
+        {
+            var sys = TryGetSystemProxy();
+            if (!string.IsNullOrEmpty(sys)) return sys;
+            try
+            {
+                if (!string.IsNullOrEmpty(VeloApi.Base))
+                {
+                    var cfg = VeloApi.GetConfigs();
+                    if (cfg != null && cfg.TunEnabled && cfg.MixedPort > 0)
+                        return "http://127.0.0.1:" + cfg.MixedPort;
+                }
+            }
+            catch { }
+            return "";
         }
 
         // 注册表值可能是 string / int / long / byte[]，Convert 遇到不认识的就抛
@@ -3243,7 +3277,23 @@ namespace V2rayNSwitch
                     return;
                 }
 
-                // ---- Codex 使用环境（ip.net.coffee/gpt/codex.html 的 11 项全覆盖，全程不重启 v2rayN）----
+                // ---- Muse 支持地区出口（只切 selector，不停止或重启 v2rayN）----
+                if (a == "--muse-candidate")
+                {
+                    TryAttachConsole();
+                    Core.Initialize();
+                    Console.WriteLine();
+                    Console.WriteLine("  正在选择 Muse 支持地区出口（US/CA，验证实际出口后才返回）…");
+                    string museMessage;
+                    bool museOk = CodexCheck.SelectMuseCandidate(
+                        delegate(string m) { Console.WriteLine("  " + m); }, out museMessage);
+                    Console.WriteLine("  " + (museOk ? "✓ " : "! ") + museMessage);
+                    Console.WriteLine("  v2rayN / velocore 全程未停止、未重启，旧节点连接已按切换策略清理。");
+                    Environment.ExitCode = museOk ? 0 : 2;
+                    return;
+                }
+
+                // ---- Codex 使用环境（11 项指南 + Meta/Muse 第 12 项检测，全程不重启 v2rayN）----
                 //
                 //   --codex-status  只读：看 guiNConfig + binConfigs\config.json + 回滚快照
                 //   --codex-check   只读：完整 11 项实测体检（IP质量/稳定性/TCP/WebRTC/指纹/DNS泄露/IPv6/3端点连通/优先级/复用/并发/路径）
@@ -3299,7 +3349,7 @@ namespace V2rayNSwitch
                     if (a == "--codex-check")
                     {
                         Console.WriteLine();
-                        Console.WriteLine("  正在执行 Codex 11 项完整环境体检（只读，不重启 v2rayN）…");
+                        Console.WriteLine("  正在执行 Codex 12 项完整环境体检（含 Meta/Muse 注册地区，只读，不重启 v2rayN）…");
                         Console.WriteLine();
                         var report = CodexCheck.Run(delegate(string m) { Console.WriteLine("  " + m); });
                         var text = report.Format();
@@ -3615,6 +3665,7 @@ namespace V2rayNSwitch
                     Console.WriteLine("  skip_restart      = " + Core.SkipRestart);
                     Console.WriteLine("  rule_mode_persistent = " + Core.RuleModePersistent + " (target=" + Core.RuleModePersistTarget + ")");
                     Console.WriteLine("  ai_watch_enabled  = " + Core.AiWatchEnabled);
+                    Console.WriteLine("  ai_block_enabled  = " + Core.AiBlockEnabled);
                     Console.WriteLine("  theme             = " + Core.ThemeName);
 
                     if (!string.IsNullOrEmpty(Core.SettingsMigrateWarning))
@@ -3781,8 +3832,9 @@ namespace V2rayNSwitch
                     Console.WriteLine("  V2rayNSwitch.exe --lang-status  查看浏览器语言当前是什么");
                     Console.WriteLine("  V2rayNSwitch.exe --lang-restore 浏览器语言恢复「跟随系统」（会先关浏览器）");
                     Console.WriteLine("  V2rayNSwitch.exe --claude-exit  探测 Claude 实际出口（含 IPv6）");
+                    Console.WriteLine("  V2rayNSwitch.exe --muse-candidate 切到并验证 Muse 支持地区（US/CA，不重启）");
                     Console.WriteLine("  V2rayNSwitch.exe --codex-status 看 Codex 配置与运行同步状态（只读）");
-                    Console.WriteLine("  V2rayNSwitch.exe --codex-check  跑 Codex 11 项完整体检（IP/稳定性/TCP/WebRTC/DNS/IPv6/3端点/并发/路径）");
+                    Console.WriteLine("  V2rayNSwitch.exe --codex-check  跑 Codex 12 项完整体检（IP/稳定性/TCP/WebRTC/DNS/IPv6/端点/并发/路径/Meta-Muse）");
                     Console.WriteLine("  V2rayNSwitch.exe --codex-setup  一键设置 Codex 使用环境（全程不停止不重启 v2rayN）");
                     Console.WriteLine("  V2rayNSwitch.exe --codex-undo   回滚最近一次 Codex 设置（全程不停止不重启 v2rayN）");
                     Console.WriteLine("  V2rayNSwitch.exe --ipv6 [status|off|on] [all|global]");

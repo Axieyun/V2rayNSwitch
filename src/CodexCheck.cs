@@ -4,14 +4,16 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace V2rayNSwitch
 {
     /// <summary>
-    /// 《Codex 稳定使用指南：11 项关键配置》全项实测体检引擎（只读，全程不重启 v2rayN）。
+    /// 《Codex 稳定使用指南：11 项关键配置》加 Meta/Muse 注册地区检测（只读，全程不重启 v2rayN）。
     ///
-    /// 逐条核验 ip.net.coffee/gpt/codex.html 与 /gpt/site.html 的全部 11 项：
+    /// 逐条核验 ip.net.coffee/gpt/codex.html 与 /gpt/site.html 的全部 11 项，
+    /// 再补充 Meta/Muse 支持地区、账号资格边界与登录端点的第 12 项：
     ///   1. 出口 IP 质量（家宽/ISP > 原生 > 机房/共享 + 信任分 + OpenAI 支持地区）
     ///   2. IP 稳定性策略（24h 出口变动追踪：家宽允许动态，机房需固定不乱切）
     ///   3. 强制 TCP / 远离 UDP（QUIC 策略 + 当前节点传输协议 h2/TCP vs h3/UDP + WebRTC 防泄露）
@@ -26,6 +28,11 @@ namespace V2rayNSwitch
     /// </summary>
     internal static class CodexCheck
     {
+        // Windows Schannel 在这台机器上同时建立多个 curl TLS 会话时会偶发
+        // SEC_E_NO_CREDENTIALS。端点检测本身是只读操作，串行化不会改变
+        // 结论，却能避免把可用节点误报成全部不可达。
+        static readonly object EndpointProbeGate = new object();
+
         public enum Grade { Pass, Warn, Fail }
 
         public class Item
@@ -42,8 +49,13 @@ namespace V2rayNSwitch
             public string Name = "";
             public string Url = "";
             public bool Reachable;
+            // Windows Schannel 在部分机器上会暂时返回 SEC_E_NO_CREDENTIALS。
+            // 这时仍可通过 HTTP 代理的 CONNECT 响应确认目标端口与路由可达，
+            // 但没有完成 TLS/HTTP，因此在报告中标成 CONNECT，而不是伪装成 HTTP 码。
+            public bool TransportOnly;
             public int HttpCode;
             public int TotalMs = -1;
+            public string Error = "";
         }
 
         public class Report
@@ -65,7 +77,7 @@ namespace V2rayNSwitch
             {
                 var sb = new StringBuilder();
                 sb.AppendLine("══════════════════════════════════════════════════════════════");
-                sb.AppendLine("  Codex 11 项环境体检报告   " + CheckedAt.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("  Codex 12 项环境体检报告   " + CheckedAt.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("══════════════════════════════════════════════════════════════");
                 if (!string.IsNullOrEmpty(CurrentNode))
                     sb.AppendLine("  当前节点    " + CurrentNode
@@ -115,10 +127,171 @@ namespace V2rayNSwitch
             "US", "CA",
         };
 
+        /// <summary>
+        /// Muse 网络支持地区。它是工具的可配置网络判定集合，不代表 Meta 对账号
+        /// 一定放行。Meta 官方公开页只说明 Muse 仍在 limited testing，且可用性
+        /// 还会随地区和账号变化。没有登录态时，工具必须把账号资格报告为未知，
+        /// 不能把一个支持地区误写成“候选地区”或把注册成功推断为已开通。
+        /// </summary>
+        public static readonly string[] MuseSupportedCountries = new[] { "US", "CA" };
+
+        // 保留旧名称，避免外部脚本和旧版本编译产物失效。
+        public static readonly string[] MuseCandidateCountries = MuseSupportedCountries;
+
         public static bool IsOpenAiSupportedCountry(string cc)
         {
             if (string.IsNullOrWhiteSpace(cc)) return true;
             return !UnsupportedCountries.Contains(cc.Trim());
+        }
+
+        public static bool IsMuseCandidateCountry(string cc)
+        {
+            if (string.IsNullOrWhiteSpace(cc)) return false;
+            var code = cc.Trim().ToUpperInvariant();
+            return MuseSupportedCountries.Any(x => string.Equals(x, code, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>
+        /// Muse 的网络层判定。它只判断当前出口是否属于本地配置的支持地区，
+        /// 以及 Muse / Meta 登录端点是否可达。账号是否已注册、是否在 waitlist、
+        /// 是否被 Meta 按账号策略放行，需要登录态，不能由匿名 HTTP 探针伪造。
+        /// </summary>
+        public enum MuseAccountState
+        {
+            Unknown,
+            Ready,
+            Waitlist,
+            RegionBlocked
+        }
+
+        public sealed class MuseAccessResult
+        {
+            public string Country = "";
+            public bool NetworkSupported;
+            public bool MuseEndpointReachable;
+            public bool MetaAuthReachable;
+            public MuseAccountState AccountState = MuseAccountState.Unknown;
+            public string AccountEvidence = "未提供登录态，无法读取账号资格";
+        }
+
+        public static MuseAccessResult DetectMuseAccess(string country, EndpointProbe muse,
+            EndpointProbe metaAuth)
+        {
+            var r = new MuseAccessResult
+            {
+                Country = (country ?? "").Trim().ToUpperInvariant(),
+                MuseEndpointReachable = muse != null && muse.Reachable,
+                MetaAuthReachable = metaAuth != null && metaAuth.Reachable,
+            };
+            r.NetworkSupported = IsMuseCandidateCountry(r.Country);
+            if (!r.NetworkSupported)
+                r.AccountEvidence = "当前出口不在本地 Muse 支持地区集合内";
+            else if (!r.MuseEndpointReachable || !r.MetaAuthReachable)
+                r.AccountEvidence = "支持地区出口已命中，但 Muse / Meta 登录端点不完整";
+            return r;
+        }
+
+        /// <summary>
+        /// 切到一条经过本地体检记录筛选的 Muse 支持地区节点。
+        /// 只调用 velocore selector，不停止或重启 v2rayN。切换后重新读取实际出口，
+        /// 防止节点名标注和真实 GeoIP 不一致时误把注册流量放到错误地区。
+        /// </summary>
+        public static bool SelectMuseCandidate(Action<string> progress, out string message)
+        {
+            if (progress == null) progress = delegate(string s) { };
+            message = "";
+            try
+            {
+                if (string.IsNullOrEmpty(VeloApi.Base) && !string.IsNullOrEmpty(V2Config.BinConfigPath))
+                    VeloApi.Discover(V2Config.BinConfigPath);
+                var selector = VeloApi.FindSelectorGroup("proxy");
+                if (string.IsNullOrEmpty(selector))
+                {
+                    message = "找不到 v2rayN 代理选择器";
+                    return false;
+                }
+                var group = VeloApi.GetGroup(selector);
+                if (group == null || group.All == null || group.All.Count == 0)
+                {
+                    message = "代理选择器没有可用节点";
+                    return false;
+                }
+
+                var transports = V2Config.ReadNodeTransports();
+                var currentNode = group.Now ?? "";
+                string currentTransport;
+                if (!transports.TryGetValue(currentNode, out currentTransport)) currentTransport = "";
+                var currentTransportLower = (currentTransport ?? "").ToLowerInvariant();
+                bool currentIsTcp = currentTransportLower != "h3"
+                    && currentTransportLower != "quic"
+                    && currentTransportLower != "udp";
+                var current = Core.GetExitInfo(null, null);
+                var currentCc = current != null ? (current.Country ?? "").ToUpperInvariant() : "";
+                if (IsMuseCandidateCountry(currentCc) && currentIsTcp)
+                {
+                    message = "当前出口已经是 Muse 支持地区 " + currentCc + "，且节点为 TCP/h2，保持原节点不切换";
+                    return true;
+                }
+                if (IsMuseCandidateCountry(currentCc) && !currentIsTcp)
+                    progress("当前出口是 Muse 支持地区 " + currentCc + "，但节点协议为 " + (string.IsNullOrEmpty(currentTransport) ? "未知" : currentTransport) + "，继续寻找 TCP/h2 节点");
+
+                var cached = NodeScanStore.Load();
+                var available = new HashSet<string>(group.All, StringComparer.OrdinalIgnoreCase);
+                var candidates = new List<NodeScanStore.Row>();
+                if (cached != null && cached.Rows != null)
+                {
+                    candidates = cached.Rows.Where(r => r != null
+                            && !string.IsNullOrEmpty(r.Node)
+                            && available.Contains(r.Node)
+                            && IsMuseCandidateCountry(r.Cc)
+                            && r.DelayMs > 0)
+                        .Where(r =>
+                        {
+                            string tr;
+                            if (!transports.TryGetValue(r.Node, out tr) || string.IsNullOrEmpty(tr)) tr = r.Transport;
+                            tr = (tr ?? "").ToLowerInvariant();
+                            return tr != "h3" && tr != "quic" && tr != "udp";
+                        })
+                        .OrderBy(r => (r.Attr ?? "").IndexOf("住宅", StringComparison.OrdinalIgnoreCase) >= 0 ? 0 : 1)
+                        .ThenBy(r => r.Level >= 0 ? r.Level : 99)
+                        .ThenBy(r => r.DelayMs)
+                        .Take(12)
+                        .ToList();
+                }
+                if (candidates.Count == 0)
+                {
+                    message = "本地节点体检缓存中没有 US/CA 的 TCP/h2 支持地区节点，请先运行「节点体检」";
+                    return false;
+                }
+
+                foreach (var row in candidates)
+                {
+                    progress("尝试 Muse 支持地区节点「" + row.Node + "」（" + row.Cc + "）…");
+                    string error = "";
+                    if (!VeloApi.SelectNodeAndWait(selector, row.Node, 6000, out error))
+                    {
+                        progress("  跳过：" + (string.IsNullOrEmpty(error) ? "切换失败" : error));
+                        continue;
+                    }
+                    Thread.Sleep(1200);
+                    var exit = Core.GetExitInfo(null, null);
+                    var cc = exit != null ? (exit.Country ?? "").ToUpperInvariant() : "";
+                    if (IsMuseCandidateCountry(cc))
+                    {
+                        message = "已无重启切到 Muse 支持地区 " + cc + "：" + row.Node;
+                        return true;
+                    }
+                    progress("  实际出口为 " + (string.IsNullOrEmpty(cc) ? "未知地区" : cc)
+                        + "，与缓存标注不符，继续尝试下一条");
+                }
+                message = "支持地区节点均未验证为 US/CA 实际出口，未把注册流量留在错误地区";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                message = "切换 Muse 支持地区节点失败：" + ex.Message;
+                return false;
+            }
         }
 
         public static Grade ClassifyPathTier(string cc, int apiMs, out string label)
@@ -189,7 +362,7 @@ namespace V2rayNSwitch
             }
 
             // 2) 并发网络实测（把 出口IP+风险画像 与 DNS泄露/IPv6/4端点 重叠并行，总耗时更短且给 DNS 探针充足时间）
-            progress("并发检测出口 IP / 风险画像 / DNS 泄露 / IPv6 / OpenAI 端点连通性 …");
+            progress("并发检测出口 IP / 风险画像 / DNS 泄露 / IPv6 / OpenAI / Meta-Muse 端点连通性 …");
             ExitInfo exit = null;
             IpRisk.Profile risk = null;
             Scamalytics.Profile sa = null;
@@ -219,17 +392,11 @@ namespace V2rayNSwitch
             var delayTask = Task.Run(() => (coreAlive && !string.IsNullOrEmpty(rep.CurrentNode))
                 ? VeloApi.NodeDelay(rep.CurrentNode, 3000) : -1);
 
-            var epApiTask = Task.Run(() => ProbeEndpoint("api.openai.com", "https://api.openai.com/v1/models"));
-            var epChatTask = Task.Run(() => ProbeEndpoint("chatgpt.com", "https://chatgpt.com/"));
-            var epOpenAiTask = Task.Run(() => ProbeEndpoint("openai.com", "https://openai.com/"));
-            var epArkoseTask = Task.Run(() => ProbeEndpoint("arkoselabs", "https://client-api.arkoselabs.com/"));
-
             try
             {
                 Task.WaitAll(new Task[]
                 {
                     exitAndRiskTask, dnsLeakTask, v6Task, dnsApiTask, delayTask,
-                    epApiTask, epChatTask, epOpenAiTask, epArkoseTask,
                 }, 22000);
             }
             catch { }
@@ -238,10 +405,26 @@ namespace V2rayNSwitch
             var pubV6 = v6Task.IsCompleted ? (v6Task.Result ?? "") : "";
             var dnsApiAns = dnsApiTask.IsCompleted ? dnsApiTask.Result : new List<string>();
             var nodeDelay = delayTask.IsCompleted ? delayTask.Result : -1;
-            var epApi = epApiTask.IsCompleted ? epApiTask.Result : new EndpointProbe { Name = "api.openai.com" };
-            var epChat = epChatTask.IsCompleted ? epChatTask.Result : new EndpointProbe { Name = "chatgpt.com" };
-            var epOpenAi = epOpenAiTask.IsCompleted ? epOpenAiTask.Result : new EndpointProbe { Name = "openai.com" };
-            var epArkose = epArkoseTask.IsCompleted ? epArkoseTask.Result : new EndpointProbe { Name = "arkoselabs" };
+            // 先让出口画像/DNS 等并发任务收尾，再顺序做 HTTPS 端点探测。
+            // 这样不会和其它 curl 任务争用 Windows Schannel 凭据。
+            System.Threading.Thread.Sleep(1200);
+            var endpointResults = new[]
+            {
+                ProbeEndpoint("api.openai.com", "https://api.openai.com/v1/models"),
+                ProbeEndpoint("chatgpt.com", "https://chatgpt.com/"),
+                ProbeEndpoint("openai.com", "https://openai.com/"),
+                ProbeEndpoint("arkoselabs", "https://client-api.arkoselabs.com/"),
+                ProbeEndpoint("muse.ai", "https://muse.ai/"),
+                ProbeEndpoint("auth.meta.com", "https://auth.meta.com/")
+            };
+            var epApi = endpointResults.Length > 0 ? endpointResults[0] : new EndpointProbe { Name = "api.openai.com" };
+            var epChat = endpointResults.Length > 1 ? endpointResults[1] : new EndpointProbe { Name = "chatgpt.com" };
+            var epOpenAi = endpointResults.Length > 2 ? endpointResults[2] : new EndpointProbe { Name = "openai.com" };
+            var epArkose = endpointResults.Length > 3 ? endpointResults[3] : new EndpointProbe { Name = "arkoselabs" };
+            var epMuse = endpointResults.Length > 4 ? endpointResults[4] : new EndpointProbe { Name = "muse.ai" };
+            var epMetaAuth = endpointResults.Length > 5 ? endpointResults[5] : new EndpointProbe { Name = "auth.meta.com" };
+            progress("端点探测代理=" + (Core.GetEffectiveHttpProxy() ?? "") + " · 结果：api=" + FormatEp(epApi) + " · chat=" + FormatEp(epChat)
+                + " · muse=" + FormatEp(epMuse));
 
             var exitIp = (exit != null && Core.IsExitAddress(exit.Ip)) ? exit.Ip : "";
             rep.ExitIp = exitIp;
@@ -291,6 +474,9 @@ namespace V2rayNSwitch
 
             // ---- 项 11：网络路径短且干净 ----
             rep.Items.Add(EvaluateItem11(effectiveCc, epApi, nodeDelay));
+
+            // ---- 项 12：Meta / Muse 支持地区、网络端点与账号状态边界 ----
+            rep.Items.Add(EvaluateItem12(effectiveCc, isResidential, isDatacenter, isSharedOrBad, epMuse, epMetaAuth));
 
             // ---- 推荐更优 TCP 节点（从本地 NodeScanStore 缓存读，不发额外网络请求）----
             rep.RecommendedNodes = PickRecommendedNodes(rep.CurrentNode);
@@ -396,7 +582,11 @@ namespace V2rayNSwitch
         static Item EvaluateItem3(CodexEnv.Status gui, CodexEnv.VerifyResult rt, string transport, Core.WebRtcMode webrtc)
         {
             var it = new Item { Number = 3, Title = "强制 TCP & 防 UDP/WebRTC" };
-            bool quicOk = string.Equals(gui.QuicMode, CodexEnv.RecommendedQuicMode, StringComparison.OrdinalIgnoreCase)
+            // 运行配置是 velocore 当前实际读取的来源。v2rayN GUI 在切节点时可能
+            // 重新落盘旧值，所以 binConfigs 已经 auto 时不再把运行态误报为 on。
+            string effectiveQuicMode = rt.BinExists && !string.IsNullOrEmpty(rt.QuicMode)
+                ? rt.QuicMode : gui.QuicMode;
+            bool quicOk = string.Equals(effectiveQuicMode, CodexEnv.RecommendedQuicMode, StringComparison.OrdinalIgnoreCase)
                 && (!rt.BinExists || rt.Quic);
             bool isUdpNode = !string.IsNullOrEmpty(transport) &&
                 (string.Equals(transport, "h3", StringComparison.OrdinalIgnoreCase)
@@ -405,7 +595,7 @@ namespace V2rayNSwitch
             bool webrtcOk = webrtc == Core.WebRtcMode.DisableNonProxiedUdp;
 
             var issues = new List<string>();
-            if (!quicOk) issues.Add("block-quic=" + (string.IsNullOrEmpty(gui.QuicMode) ? "未配" : gui.QuicMode) + "（建议 auto）");
+            if (!quicOk) issues.Add("block-quic=" + (string.IsNullOrEmpty(effectiveQuicMode) ? "未配" : effectiveQuicMode) + "（建议 auto）");
             if (isUdpNode) issues.Add("当前节点走 " + transport + "/UDP（受限网络易抖动，建议换 h2/TCP 节点）");
             if (!webrtcOk) issues.Add("WebRTC=" + webrtc + "（建议 disable_non_proxied_udp）");
 
@@ -516,8 +706,11 @@ namespace V2rayNSwitch
             EndpointProbe openAi, EndpointProbe arkose)
         {
             var it = new Item { Number = 7, Title = "ChatGPT / Codex 单独分流" };
-            bool rulesOk = gui.AiRuleOk && (!rt.BinExists || rt.Rule)
-                && (!coreAlive || CodexEnv.LiveRulesHaveAiAtTop(liveRules));
+            // v2rayN 运行期间可能把 guiNConfig 重新落盘，而 velocore 已经持有
+            // 最新的热重载路由表。实时内核状态优先，避免把“当前已生效”误报成失败。
+            bool liveRulesOk = coreAlive && CodexEnv.LiveRulesHaveAiAtTop(liveRules);
+            bool persistedRulesOk = gui.AiRuleOk && (!rt.BinExists || rt.Rule);
+            bool rulesOk = liveRulesOk || (!coreAlive && persistedRulesOk);
 
             var epSummary = string.Format("api.openai.com={0} · chatgpt.com={1} · openai.com={2} · arkose={3}",
                 FormatEp(api), FormatEp(chat), FormatEp(openAi), FormatEp(arkose));
@@ -656,9 +849,60 @@ namespace V2rayNSwitch
             return it;
         }
 
+        static Item EvaluateItem12(string cc, bool isResidential, bool isDatacenter,
+            bool isSharedOrBad, EndpointProbe muse, EndpointProbe metaAuth)
+        {
+            var it = new Item { Number = 12, Title = "Meta / Muse 支持地区与账号状态" };
+            var supported = string.Join(" / ", MuseSupportedCountries);
+            var endpointText = "muse.ai=" + FormatEp(muse) + " · auth.meta.com=" + FormatEp(metaAuth);
+            var access = DetectMuseAccess(cc, muse, metaAuth);
+
+            if (!access.NetworkSupported)
+            {
+                it.Status = Grade.Warn;
+                it.Summary = string.IsNullOrEmpty(access.Country)
+                    ? "出口地区未知，无法判断 Muse 支持地区"
+                    : "当前出口 " + access.Country + " 不在本地 Muse 支持地区集合（" + supported + "）";
+                it.Detail = "支持地区配置为 " + supported + " · " + endpointText
+                    + " · 账号资格无法在未登录状态下判定";
+                return it;
+            }
+
+            if (isSharedOrBad || isDatacenter)
+            {
+                it.Status = Grade.Warn;
+                it.Summary = access.Country + " 属于 Muse 支持地区，但当前 IP 不是干净住宅线路";
+                it.Detail = (isSharedOrBad ? "检测到 VPN/代理滥用或高风险画像" : "检测到机房/数据中心画像")
+                    + " · 注册时优先使用固定的家宽/ISP 出口 · " + endpointText
+                    + " · 账号状态未知，不能把网络支持等同于账号已开通";
+                return it;
+            }
+
+            if (!muse.Reachable || !metaAuth.Reachable)
+            {
+                it.Status = Grade.Warn;
+                it.Summary = access.Country + " 是 Muse 支持地区，但 Muse / Meta 登录端点未全部连通";
+                it.Detail = endpointText + " · 先修复 TLS/代理连通性，再进行注册"
+                    + " · 账号状态未知";
+                return it;
+            }
+
+            // 到这里的结论是“网络支持地区 + 端点可达”。没有认证 Cookie 或
+            // Meta 返回的登录态时，不能把“注册成功”或“已开通”写成检测结果。
+            it.Status = isResidential ? Grade.Pass : Grade.Warn;
+            it.Summary = access.Country + " 属于 Muse 支持地区，网络与登录端点均可达"
+                + (isResidential ? "，出口为家宽/ISP" : "，出口画像仍需人工确认");
+            it.Detail = "支持地区 " + supported + " · " + endpointText
+                + " · 账号状态：未知（需在 muse.ai 登录后以页面状态确认 Ready / Waitlist / Region blocked）";
+            return it;
+        }
+
         static string FormatEp(EndpointProbe p)
         {
-            if (p == null || !p.Reachable) return "不通";
+            if (p == null || !p.Reachable)
+                return p == null || string.IsNullOrEmpty(p.Error) ? "不通" : "不通(" + Util.Truncate(p.Error, 48) + ")";
+            if (p.TransportOnly)
+                return "CONNECT(" + p.TotalMs + "ms)";
             return p.HttpCode + "(" + p.TotalMs + "ms)";
         }
 
@@ -671,32 +915,120 @@ namespace V2rayNSwitch
             var r = new EndpointProbe { Name = name, Url = url };
             try
             {
-                var curl = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
-                if (!File.Exists(curl)) return r;
-
-                var args = "--silent --show-error --max-time 6 --connect-timeout 4 "
-                         + "--output NUL --write-out \"%{http_code}|%{time_total}\" "
-                         + Util.QuoteArgument(url);
-                string stderr;
-                int exitCode;
-                bool timedOut;
-                var outText = Util.Run(curl, args, 8000, out stderr, out exitCode, out timedOut);
-                if (timedOut || string.IsNullOrWhiteSpace(outText)) return r;
-
-                var parts = outText.Trim().Split('|');
-                int code;
-                if (parts.Length >= 1 && int.TryParse(parts[0], out code) && code >= 100 && code < 600)
+                lock (EndpointProbeGate)
                 {
-                    r.HttpCode = code;
-                    r.Reachable = true;
+                    var curl = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+                    if (!File.Exists(curl)) return r;
+
+                    var probeProxy = Core.GetEffectiveHttpProxy();
+                    var args = "--silent --show-error --max-time 6 --connect-timeout 4 "
+                             + "--output NUL --write-out \"%{http_code}|%{time_total}\" "
+                             + (string.IsNullOrEmpty(probeProxy)
+                                 ? ""
+                                 : "--proxy " + Util.QuoteArgument(probeProxy) + " ")
+                             + Util.QuoteArgument(url);
+                    string stderr;
+                    int exitCode;
+                    bool timedOut;
+                    var outText = Util.Run(curl, args, 8000, out stderr, out exitCode, out timedOut);
+                    if (timedOut)
+                    {
+                        r.Error = "超时";
+                    }
+                    else if (string.IsNullOrWhiteSpace(outText))
+                    {
+                        r.Error = "curl exit=" + exitCode + (string.IsNullOrEmpty(stderr) ? "" : " " + Util.Truncate(stderr.Trim(), 80));
+                    }
+                    else
+                    {
+                        var parts = outText.Trim().Split('|');
+                        int code;
+                        if (parts.Length >= 1 && int.TryParse(parts[0], out code) && code >= 100 && code < 600)
+                        {
+                            r.HttpCode = code;
+                            r.Reachable = true;
+                        }
+                        else
+                        {
+                            r.Error = "curl code=" + (parts.Length > 0 ? parts[0] : "?")
+                                + (string.IsNullOrEmpty(stderr) ? "" : " " + Util.Truncate(stderr.Trim(), 80));
+                        }
+                        double sec;
+                        if (parts.Length >= 2 && double.TryParse(parts[1], NumberStyles.Any, CultureInfo.InvariantCulture, out sec))
+                            r.TotalMs = (int)Math.Round(sec * 1000.0);
+                    }
+
+                    // curl.exe 在 Windows 使用 Schannel。若凭据句柄暂时不可用，
+                    // 不应把已经成功建立的代理 CONNECT 误判为“全链路不通”。
+                    // CONNECT 是无副作用的 TCP/代理层探测，随后仍保留 curl 错误信息。
+                    if (!r.Reachable && !string.IsNullOrEmpty(probeProxy))
+                    {
+                        int connectMs;
+                        string connectError;
+                        if (TryProxyConnect(probeProxy, new Uri(url).Host, 443, 4000, out connectMs, out connectError))
+                        {
+                            r.Reachable = true;
+                            r.TransportOnly = true;
+                            r.TotalMs = connectMs;
+                            r.Error = "TLS 探测失败，代理 CONNECT 已建立";
+                        }
+                        else if (!string.IsNullOrEmpty(connectError) && string.IsNullOrEmpty(r.Error))
+                        {
+                            r.Error = connectError;
+                        }
+                    }
                 }
-                double sec;
-                if (parts.Length >= 2 && double.TryParse(parts[1], NumberStyles.Any, CultureInfo.InvariantCulture, out sec))
-                    r.TotalMs = (int)Math.Round(sec * 1000.0);
             }
-            catch { }
+            catch (Exception ex) { r.Error = ex.Message; }
             return r;
+        }
+
+        static bool TryProxyConnect(string proxy, string host, int port, int timeoutMs,
+            out int elapsedMs, out string error)
+        {
+            elapsedMs = -1;
+            error = "";
+            try
+            {
+                var uri = new Uri(proxy);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                using (var client = new System.Net.Sockets.TcpClient())
+                {
+                    var ar = client.BeginConnect(uri.Host, uri.Port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+                    {
+                        try { client.Close(); } catch { }
+                        error = "CONNECT 超时";
+                        return false;
+                    }
+                    client.EndConnect(ar);
+                    client.ReceiveTimeout = timeoutMs;
+                    client.SendTimeout = timeoutMs;
+                    using (var stream = client.GetStream())
+                    {
+                        var request = "CONNECT " + host + ":" + port + " HTTP/1.1\r\n"
+                            + "Host: " + host + ":" + port + "\r\n"
+                            + "Proxy-Connection: Keep-Alive\r\n\r\n";
+                        var bytes = Encoding.ASCII.GetBytes(request);
+                        stream.Write(bytes, 0, bytes.Length);
+                        var buf = new byte[4096];
+                        var count = stream.Read(buf, 0, buf.Length);
+                        var response = Encoding.ASCII.GetString(buf, 0, count);
+                        elapsedMs = (int)sw.ElapsedMilliseconds;
+                        if (response.IndexOf("HTTP/1.1 200", StringComparison.OrdinalIgnoreCase) >= 0
+                            || response.IndexOf("HTTP/1.0 200", StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                        error = "CONNECT 返回 " + Util.Truncate(response.Replace("\r", " ").Replace("\n", " ").Trim(), 80);
+                        return false;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                error = "CONNECT " + ex.Message;
+                return false;
+            }
         }
 
         // ---------------------------------------------------------------

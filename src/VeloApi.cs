@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
@@ -461,6 +462,143 @@ namespace V2rayNSwitch
                 return false;
             }
             catch (Exception ex) { error = ex.Message; return false; }
+        }
+
+        /// <summary>
+        /// 切节点并确认 velocore 已经把 selector 的运行态切到目标节点。
+        ///
+        /// PUT /proxies/{group} 返回 204 只代表请求被接受。某些线路正在
+        /// 建立 h3/TCP 连接时，/proxies/{group}.now 会晚几百毫秒甚至几秒才
+        /// 更新。调用方如果只看 204 就立即查询出口，容易得到旧节点的出口，
+        /// 或把尚未建立的线路误判成“切换成功”。这里轮询运行态，仍然只用
+        /// v2rayN 的本地控制 API，不停止、不重启 v2rayN 或 velocore。
+        /// </summary>
+        public static bool SelectNodeAndWait(string group, string node, out string error)
+        {
+            return SelectNodeAndWait(group, node, 5000, out error);
+        }
+
+        public static bool SelectNodeAndWait(string group, string node, int timeoutMs, out string error)
+        {
+            error = "";
+            group = (group ?? "").Trim();
+            node = (node ?? "").Trim();
+            if (group.Length == 0 || node.Length == 0)
+            {
+                error = "节点组或节点名为空";
+                return false;
+            }
+
+            timeoutMs = Math.Max(500, Math.Min(15000, timeoutMs));
+            var before = GetGroup(group);
+            if (before == null || string.IsNullOrEmpty(before.Name))
+            {
+                error = "代理组「" + group + "」不存在或控制接口未响应";
+                return false;
+            }
+            if (before.All != null && before.All.Count > 0 &&
+                !before.All.Any(x => string.Equals(x, node, StringComparison.OrdinalIgnoreCase)))
+            {
+                error = "节点「" + node + "」不在代理组「" + group + "」中";
+                return false;
+            }
+            if (string.Equals(before.Now ?? "", node, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            string selectError;
+            if (!SelectNode(group, node, out selectError))
+            {
+                error = selectError;
+                return false;
+            }
+
+            var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            string observed = before.Now ?? "";
+            while (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(120);
+                var after = GetGroup(group);
+                if (after == null) continue;
+                observed = after.Now ?? observed;
+                if (string.Equals(observed, node, StringComparison.OrdinalIgnoreCase))
+                {
+                    // 已建立连接会继续保留旧 chain。删掉切换前由旧节点承载的
+                    // 连接，让浏览器/Codex 在下一次请求中使用新节点。只删旧
+                    // 节点连接，不执行 DELETE /connections（不会误伤其它线路）。
+                    if (!string.Equals(before.Now ?? "", node, StringComparison.OrdinalIgnoreCase))
+                        CloseConnectionsUsingNode(before.Now);
+                    return true;
+                }
+            }
+
+            error = "切节点请求已接受，但运行态未在 " + timeoutMs + " ms 内对齐。"
+                + " 目标「" + node + "」，当前「" + (string.IsNullOrEmpty(observed) ? "未知" : observed) + "」";
+            return false;
+        }
+
+        /// <summary>
+        /// 关闭当前连接表中以指定节点为首段的连接。v2rayN/velocore 支持
+        /// DELETE /connections/{id}，无需重启内核即可让后续请求重新建链。
+        /// 返回成功关闭的数量，失败项留给内核自然超时。
+        /// </summary>
+        public static int CloseConnectionsUsingNode(string node)
+        {
+            if (string.IsNullOrEmpty(node) || string.IsNullOrEmpty(Base)) return 0;
+            int closed = 0;
+            try
+            {
+                var list = GetConnections();
+                foreach (var c in list)
+                {
+                    if (c == null || string.IsNullOrEmpty(c.Id)) continue;
+                    var chain = c.ChainsText ?? "";
+                    var first = chain;
+                    int sep = chain.IndexOf('>');
+                    if (sep >= 0) first = chain.Substring(0, sep);
+                    if (!string.Equals(first, node, StringComparison.OrdinalIgnoreCase)) continue;
+                    try
+                    {
+                        var code = HttpCode("DELETE", Base + "/connections/" + Uri.EscapeDataString(c.Id), null, 5000);
+                        if (code >= 200 && code < 300) closed++;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            return closed;
+        }
+
+        /// <summary>
+        /// 找到可切换的 selector 组。优先使用 v2rayN 默认的 proxy 组，
+        /// 找不到时再从 /proxies 中选第一个包含真实节点的 selector。
+        /// </summary>
+        public static string FindSelectorGroup(string preferred)
+        {
+            var names = new List<string>();
+            if (!string.IsNullOrEmpty(preferred)) names.Add(preferred);
+            foreach (var n in new[] { "proxy", "PROXY", "Proxy", "节点选择" })
+                if (!names.Any(x => string.Equals(x, n, StringComparison.OrdinalIgnoreCase))) names.Add(n);
+
+            foreach (var name in names)
+            {
+                var g = GetGroup(name);
+                if (g != null && string.Equals(g.Type ?? "", "Selector", StringComparison.OrdinalIgnoreCase)
+                    && g.All != null && g.All.Count > 0)
+                    return name;
+            }
+
+            var all = GetProxies();
+            if (all != null)
+            {
+                foreach (var kv in all)
+                {
+                    var g = kv.Value;
+                    if (g == null || !g.IsGroup || g.All == null || g.All.Count == 0) continue;
+                    if (string.Equals(g.Type ?? "", "Selector", StringComparison.OrdinalIgnoreCase))
+                        return kv.Key;
+                }
+            }
+            return "";
         }
 
         // ---------------------------------------------------------------
